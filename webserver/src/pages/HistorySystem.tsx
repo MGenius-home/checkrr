@@ -222,6 +222,7 @@ export function HistorySystem({ refreshSignal }: HistorySystemProps) {
               <KV label="Version" value={sys.version} />
               <KV label="Uptime" value={formatSeconds(sys.uptimeSec)} />
               <KV label="Mode" value={sys.readonly ? 'Read-Only (strict)' : 'Read-Write'} />
+              <KV label="Workers" value={`${sys.config.workers ?? 1}`} />
               <KV label="*arr Actions" value={sys.arrEnabled ? 'Enabled' : 'Disabled'} />
               <KV label="API Auth" value={sys.auth.enabled ? 'API Key Required' : 'Open (no key set)'} />
               <KV label="MCP Endpoint" value={sys.mcp.enabled ? (sys.mcp.allowWrite ? 'Enabled (R/W)' : 'Enabled (Read-Only)') : 'Disabled'} />

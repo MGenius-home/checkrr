@@ -111,6 +111,7 @@ export interface StatusSnapshot {
   state: ScanStateName;
   trigger?: string;
   readonly: boolean;
+  workers?: number;
   startedAt?: string;
   inventoryDoneAt?: string;
   elapsedMs: number;
@@ -248,6 +249,7 @@ export interface SystemInfo {
   config: {
     readonly: boolean;
     arrEnabled: boolean;
+    workers?: number;
     checkPaths: string[];
     ignoreExts: string[];
     ignorePaths: string[];

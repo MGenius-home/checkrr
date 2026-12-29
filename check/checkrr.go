@@ -65,6 +65,7 @@ type ConnectionStatus struct {
 type ConfigSummary struct {
 	ReadOnly           bool     `json:"readonly"`
 	ArrEnabled         bool     `json:"arrEnabled"`
+	Workers            int      `json:"workers"`
 	CheckPaths         []string `json:"checkPaths"`
 	IgnoreExts         []string `json:"ignoreExts"`
 	IgnorePaths        []string `json:"ignorePaths"`
@@ -137,6 +138,7 @@ type Checkrr struct {
 	ffMpegHwaccelOutputFormat string
 	readOnly                  bool
 	arrEnabled                bool
+	workers                   int
 	progressLogPct            int
 	FullConfig                *koanf.Koanf
 	config                    *koanf.Koanf
@@ -145,6 +147,7 @@ type Checkrr struct {
 	Localizer                 *i18n.Localizer
 
 	runMu       sync.Mutex
+	notifyMu    sync.Mutex
 	activeRunID string
 	cancelFn    context.CancelFunc
 	runDone     chan struct{}
@@ -192,9 +195,17 @@ func (c *Checkrr) FromConfig(conf *koanf.Koanf) {
 	} else {
 		c.progressLogPct = conf.Int("progresslog")
 	}
+	w := conf.Int("workers")
+	if w < 1 {
+		w = 1
+	} else if w > 32 {
+		w = 32
+	}
+	c.workers = w
 
 	if c.Progress != nil {
 		c.Progress.SetReadOnly(c.readOnly)
+		c.Progress.ConfigureScan(c.workers, c.ffMpegFull)
 	}
 
 	c.connCacheMu.Lock()
@@ -212,6 +223,15 @@ func (c *Checkrr) IsArrEnabled() bool {
 	c.cfgMu.RLock()
 	defer c.cfgMu.RUnlock()
 	return c.arrEnabled
+}
+
+func (c *Checkrr) Workers() int {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	if c.workers < 1 {
+		return 1
+	}
+	return c.workers
 }
 
 func (c *Checkrr) IsRunning() bool {
@@ -244,6 +264,7 @@ func (c *Checkrr) ConfigSummary() ConfigSummary {
 	return ConfigSummary{
 		ReadOnly:           c.readOnly,
 		ArrEnabled:         c.arrEnabled,
+		Workers:            max(1, c.workers),
 		CheckPaths:         copyStrings(c.checkPaths),
 		IgnoreExts:         copyStrings(c.ignoreExts),
 		IgnorePaths:        copyStrings(c.ignorePaths),
@@ -574,6 +595,7 @@ func (c *Checkrr) executeRun(ctx context.Context, runID, trigger string, roots [
 
 	invDoneAt := time.Now().UTC()
 	if c.Progress != nil {
+		c.Progress.ConfigureScan(c.Workers(), c.ffMpegFull)
 		c.Progress.FinishInventory(inv.TotalFiles, inv.TotalBytes, inv.KnownFiles, inv.NewFiles, inv.NewBytes, inv.RootStats)
 	}
 	if c.Bus != nil {
@@ -642,7 +664,7 @@ func (c *Checkrr) executeRun(ctx context.Context, runID, trigger string, roots [
 	if status == store.RunStatusCancelled {
 		desc = "A checkrr scan was cancelled"
 	}
-	c.notifications.Notify(title, desc, "endrun", "")
+	c.notify(title, desc, "endrun", "")
 
 	c.Stats.SyncFromCounters(c.snapshotCounters())
 	c.Stats.Stop()

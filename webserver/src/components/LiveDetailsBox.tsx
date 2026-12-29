@@ -36,15 +36,22 @@ export function LiveDetailsBox({ current, recent, logs, state, currentDir }: Liv
     <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       {/* Left: Currently doing */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm flex flex-col">
-        <div className="flex items-center gap-2 mb-3">
-          <Cpu className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-            Currently Doing
-          </h3>
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-indigo-500" />
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+              Currently Doing
+            </h3>
+          </div>
+          {current.length > 0 && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+              {current.length} active
+            </span>
+          )}
         </div>
 
         {current.length > 0 ? (
-          <div className="space-y-4">
+          <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
             {current.map((job) => {
               const { dir, base } = splitFilePath(job.path);
               const badgeCls =
@@ -53,7 +60,9 @@ export function LiveDetailsBox({ current, recent, logs, state, currentDir }: Liv
               return (
                 <div
                   key={job.path}
-                  className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2.5"
+                  className={`rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 ${
+                    current.length > 1 ? 'p-3 space-y-2' : 'p-4 space-y-2.5'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-mono border ${badgeCls}`}>

@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/aetaric/checkrr/logging"
 	"github.com/nicksnyder/go-i18n/v2/i18n"
@@ -13,6 +14,7 @@ import (
 )
 
 type CSV struct {
+	mu         sync.Mutex
 	FilePath   string
 	fileHandle *os.File
 	fileWriter *csv.Writer
@@ -37,11 +39,18 @@ func (c *CSV) Open() {
 
 // Write adds a bad file. size is in bytes and runtime is in seconds; 0 means unknown and is left blank
 func (c *CSV) Write(path string, t string, size int64, runtime int64, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fileWriter == nil {
+		return
+	}
 	// ffprobe can give us several lines. One is enough here
 	reason, _, _ = strings.Cut(strings.TrimSpace(reason), "\n")
-	c.fileWriter.Write([]string{path, t, blankIfZero(size), blankIfZero(runtime), strings.TrimSpace(reason)})
+	_ = c.fileWriter.Write([]string{path, t, blankIfZero(size), blankIfZero(runtime), strings.TrimSpace(reason)})
 	c.fileWriter.Flush()
-	c.Log.Debug("wrote csv entry")
+	if c.Log != nil {
+		c.Log.Debug("wrote csv entry")
+	}
 }
 
 func blankIfZero(n int64) string {
@@ -52,8 +61,17 @@ func blankIfZero(n int64) string {
 }
 
 func (c *CSV) Close() {
-	c.fileWriter.Flush()
-	c.fileHandle.Sync()
-	c.fileHandle.Close()
-	c.Log.Debug("closed csv file")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fileWriter != nil {
+		c.fileWriter.Flush()
+	}
+	if c.fileHandle != nil {
+		_ = c.fileHandle.Sync()
+		_ = c.fileHandle.Close()
+		c.fileHandle = nil
+	}
+	if c.Log != nil {
+		c.Log.Debug("closed csv file")
+	}
 }

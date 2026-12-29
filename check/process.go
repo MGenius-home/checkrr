@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aetaric/checkrr/store"
@@ -41,71 +42,111 @@ func (c *Checkrr) scanInventory(
 	invDoneAt *time.Time,
 	inv InventoryResult,
 ) {
-	lastFlush := time.Now()
-	lastLogTime := time.Now()
-	lastLogPct := 0
-	const flushInterval = 5 * time.Second
-	const logInterval = 60 * time.Second
+	workerCount := c.Workers()
+	if workerCount < 1 {
+		workerCount = 1
+	}
 
-	for _, item := range inv.Items {
-		if ctx.Err() != nil {
-			return
-		}
-		fileStart := time.Now()
-		c.setActiveFile(item, "hash-compare", "checking file hash")
-		if c.Bus != nil {
-			c.Bus.Publish("file.started", 0, map[string]any{
-				"runId": runID,
-				"path":  item.Path,
-				"root":  item.Root,
-				"size":  item.Size,
-				"known": item.Known,
-			})
-		}
+	if c.Logger != nil && workerCount > 1 {
+		c.Logger.Infof("Starting scan with %d parallel workers for %d files", workerCount, len(inv.Items))
+	}
 
-		res := c.processInventoryItem(ctx, runID, item)
-		if ctx.Err() != nil {
-			return
-		}
+	// Coordinator goroutine periodically flushes counters to SQLite and logs scan progress.
+	coordDone := make(chan struct{})
+	coordExited := make(chan struct{})
+	go func() {
+		defer close(coordExited)
+		flushTicker := time.NewTicker(5 * time.Second)
+		defer flushTicker.Stop()
+		logTicker := time.NewTicker(10 * time.Second)
+		defer logTicker.Stop()
+		lastLogTime := time.Now()
+		lastLogPct := 0
 
-		dur := time.Since(fileStart)
-		if c.Progress != nil {
-			c.Progress.FinishFile(item.Path, item.Root, item.Size, item.Known, res.WasDeep, res.Outcome, res.Category, res.Reason, dur)
-		}
-		if c.Bus != nil {
-			c.Bus.Publish("file.done", 0, map[string]any{
-				"runId":      runID,
-				"path":       item.Path,
-				"outcome":    res.Outcome,
-				"category":   res.Category,
-				"reason":     res.Reason,
-				"durationMs": dur.Milliseconds(),
-			})
-		}
-
-		// Periodically flush run counters to SQLite (every 5s instead of per-file fsync).
-		if time.Since(lastFlush) >= flushInterval {
-			c.flushRunToStore(runID, trigger, store.RunStatusRunning, roots, startedAt, invDoneAt, nil, inv, "")
-			lastFlush = time.Now()
-		}
-
-		// Periodic progress log line.
-		if c.Progress != nil && c.Logger != nil {
-			snap := c.Progress.Snapshot()
-			pct := int(snap.Scan.Percent)
-			pctStep := c.progressLogPct > 0 && pct >= lastLogPct+c.progressLogPct
-			timeStep := time.Since(lastLogTime) >= logInterval
-			if pctStep || timeStep {
-				eta := "calculating"
-				if snap.Scan.ETASec != nil {
-					eta = (time.Duration(*snap.Scan.ETASec) * time.Second).String()
+		for {
+			select {
+			case <-coordDone:
+				return
+			case <-flushTicker.C:
+				c.flushRunToStore(runID, trigger, store.RunStatusRunning, roots, startedAt, invDoneAt, nil, inv, "")
+			case <-logTicker.C:
+				if c.Progress == nil || c.Logger == nil {
+					continue
 				}
-				c.Logger.Infof("Scan %.1f%% (%d/%d) · ETA %s · last: %s", snap.Scan.Percent, snap.Scan.Processed, snap.Scan.Total, eta, item.Path)
-				lastLogPct = pct
-				lastLogTime = time.Now()
+				snap := c.Progress.Snapshot()
+				pct := int(snap.Scan.Percent)
+				pctStep := c.progressLogPct > 0 && pct >= lastLogPct+c.progressLogPct
+				timeStep := time.Since(lastLogTime) >= 60*time.Second
+				if pctStep || timeStep {
+					eta := "calculating"
+					if snap.Scan.ETASec != nil {
+						eta = (time.Duration(*snap.Scan.ETASec) * time.Second).String()
+					}
+					c.Logger.Infof("Scan %.1f%% (%d/%d) · %d active · ETA %s", snap.Scan.Percent, snap.Scan.Processed, snap.Scan.Total, len(snap.Current), eta)
+					lastLogPct = pct
+					lastLogTime = time.Now()
+				}
 			}
 		}
+	}()
+
+	jobs := make(chan InventoryItem, workerCount*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workerCount; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				fileStart := time.Now()
+				c.setActiveFile(item, "hash-compare", "checking file hash")
+				if c.Bus != nil {
+					c.Bus.Publish("file.started", 0, map[string]any{
+						"runId": runID,
+						"path":  item.Path,
+						"root":  item.Root,
+						"size":  item.Size,
+						"known": item.Known,
+					})
+				}
+
+				res := c.processInventoryItem(ctx, runID, item)
+				if ctx.Err() != nil {
+					return
+				}
+
+				dur := time.Since(fileStart)
+				if c.Progress != nil {
+					c.Progress.FinishFile(item.Path, item.Root, item.Size, item.Known, res.WasDeep, res.Outcome, res.Category, res.Reason, dur)
+				}
+				if c.Bus != nil {
+					c.Bus.Publish("file.done", 0, map[string]any{
+						"runId":      runID,
+						"path":       item.Path,
+						"outcome":    res.Outcome,
+						"category":   res.Category,
+						"reason":     res.Reason,
+						"durationMs": dur.Milliseconds(),
+					})
+				}
+			}
+		}()
 	}
+
+feedLoop:
+	for _, item := range inv.Items {
+		select {
+		case <-ctx.Done():
+			break feedLoop
+		case jobs <- item:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	close(coordDone)
+	<-coordExited
 }
 
 func (c *Checkrr) processInventoryItem(ctx context.Context, runID string, item InventoryItem) fileCheckResult {
@@ -475,7 +516,7 @@ func (c *Checkrr) checkFileCore(ctx context.Context, runID string, item Inventor
 			c.localize("CheckNotRecognized", map[string]any{"Path": path}, "not recognized"),
 		)
 	}
-	c.notifications.Notify(
+	c.notify(
 		c.localize("NotificationsUnknownFileTitle", nil, "Unknown file detected"),
 		c.localize("NotificationsUnknownFileDesc", map[string]any{"Path": path}, path+" is not recognized"),
 		"unknowndetected",
@@ -639,6 +680,9 @@ func (c *Checkrr) ffmpegDecode(
 
 func (c *Checkrr) buildFFmpegArgs(path string, window ffmpegWindow, hwaccel string) []string {
 	args := []string{"-v", "error"}
+	if c.Workers() > 1 && hwaccel == "none" {
+		args = append(args, "-threads", "2")
+	}
 	if window.measure {
 		args = append(args, "-progress", "pipe:1", "-nostats")
 	}

@@ -54,12 +54,18 @@ func (c *Checkrr) handleProblem(
 	c.notifyProblem(path, details, service)
 }
 
+func (c *Checkrr) notify(title, desc, notifType, path string) {
+	c.notifyMu.Lock()
+	defer c.notifyMu.Unlock()
+	c.notifications.Notify(title, desc, notifType, path)
+}
+
 func (c *Checkrr) dispatchToArr(path string, countStats bool) string {
 	title := c.localize("NotificationsReacquireTitle", nil, "File Reacquire")
 	for _, sonarr := range c.sonarr {
 		if sonarr.Process && sonarr.MatchPath(path) {
 			sonarr.RemoveFile(path)
-			c.notifications.Notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "sonarr"}, path+" sent to sonarr"), "reacquire", path)
+			c.notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "sonarr"}, path+" sent to sonarr"), "reacquire", path)
 			if countStats {
 				c.incCounter(func(cnt *store.RunCounters) { cnt.SonarrSubmissions++ })
 			}
@@ -69,7 +75,7 @@ func (c *Checkrr) dispatchToArr(path string, countStats bool) string {
 	for _, radarr := range c.radarr {
 		if radarr.Process && radarr.MatchPath(path) {
 			radarr.RemoveFile(path)
-			c.notifications.Notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "radarr"}, path+" sent to radarr"), "reacquire", path)
+			c.notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "radarr"}, path+" sent to radarr"), "reacquire", path)
 			if countStats {
 				c.incCounter(func(cnt *store.RunCounters) { cnt.RadarrSubmissions++ })
 			}
@@ -79,7 +85,7 @@ func (c *Checkrr) dispatchToArr(path string, countStats bool) string {
 	for _, lidarr := range c.lidarr {
 		if lidarr.Process && lidarr.MatchPath(path) {
 			lidarr.RemoveFile(path)
-			c.notifications.Notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "lidarr"}, path+" sent to lidarr"), "reacquire", path)
+			c.notify(title, c.localize("NotificationsReacquireDesc", map[string]any{"Path": path, "Service": "lidarr"}, path+" sent to lidarr"), "reacquire", path)
 			if countStats {
 				c.incCounter(func(cnt *store.RunCounters) { cnt.LidarrSubmissions++ })
 			}
@@ -168,7 +174,7 @@ func (c *Checkrr) notifyProblem(path, reason, service string) {
 			"Reason": shortReason(reason),
 		}, fmt.Sprintf("%s has a problem (%s). Read-only mode: no action taken.", path, shortReason(reason)))
 	}
-	c.notifications.Notify(title, desc, "problemdetected", path)
+	c.notify(title, desc, "problemdetected", path)
 }
 
 func (c *Checkrr) reportSuspect(runID, path, root, problem string, start float64, size int64, meta MediaMeta, countStats bool) {
@@ -184,7 +190,7 @@ func (c *Checkrr) reportSuspect(runID, path, root, problem string, start float64
 	reason := c.localize("CheckSuspectReason", map[string]any{"Time": timecode, "Error": problem}, fmt.Sprintf("suspected bad file at %s: %s", timecode, problem))
 	c.recordFinding(runID, path, root, store.FindingCategorySuspect, store.FindingSeverityWarning, shortReason(reason), reason, size, meta, countStats)
 
-	c.notifications.Notify(
+	c.notify(
 		c.localize("NotificationsProblemTitle", nil, "Problem detected"),
 		c.localize("NotificationsSuspectDesc", map[string]any{"Time": timecode, "Path": path, "Error": shortReason(problem)}, reason),
 		"problemdetected",
@@ -211,7 +217,7 @@ func (c *Checkrr) reportPermissionProblem(runID, path, root string, err error, s
 	}
 	c.recordFinding(runID, path, root, store.FindingCategoryPermission, store.FindingSeverityError, "permission denied", err.Error(), size, MediaMeta{}, countStats)
 
-	c.notifications.Notify(
+	c.notify(
 		c.localize("NotificationsProblemTitle", nil, "Problem detected"),
 		c.localize("NotificationsProblemDescPermission", map[string]any{"Path": path}, "permission denied reading "+path),
 		"problemdetected",

@@ -3,6 +3,8 @@ checkrr:
   # Hard safety lock: when true (default), checkrr never modifies/deletes files
   # and blocks all *arr write operations. Safe to mount media volumes as :ro.
   readonly: true
+  # Number of parallel scan workers (1-32; 2-6 recommended on multi-core hosts)
+  workers: 1
   # Log scan progress percentage every N% (0 to disable)
   progresslog: 5
   checkpath:

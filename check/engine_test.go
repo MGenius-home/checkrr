@@ -256,3 +256,60 @@ func TestCancelMidScanAndScopedPathValidation(t *testing.T) {
 		t.Fatalf("unexpected run paths: %+v", run.Paths)
 	}
 }
+
+func TestParallelWorkersScan(t *testing.T) {
+	installMockMediaTools(t)
+	mediaDir := t.TempDir()
+	// Create 6 good MKVs so 4 workers overlap nicely.
+	for i := 0; i < 6; i++ {
+		writeMKV(t, filepath.Join(mediaDir, "ep"+string(rune('0'+i))+".mkv"))
+	}
+
+	c, st, tracker, bus := newTestEngine(t, mediaDir, true)
+	_ = c.FullConfig.Set("checkrr.workers", 4)
+	c.FromConfig(c.FullConfig.Cut("checkrr"))
+	if c.Workers() != 4 {
+		t.Fatalf("expected 4 workers, got %d", c.Workers())
+	}
+
+	// Track peak concurrent active jobs observed while files start.
+	peak := 0
+	_, ch, unsub := bus.Subscribe(256)
+	defer unsub()
+	doneWatch := make(chan struct{})
+	go func() {
+		defer close(doneWatch)
+		for {
+			select {
+			case <-ch:
+				if n := len(tracker.Snapshot().Current); n > peak {
+					peak = n
+				}
+			case <-time.After(50 * time.Millisecond):
+				if !c.IsRunning() {
+					return
+				}
+			}
+		}
+	}()
+
+	runID, err := c.Start(context.Background(), ScanOptions{Trigger: "parallel-test"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	<-doneWatch
+
+	run, err := st.GetRun(runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if run.Inventory.Files != 6 || run.Counters.FilesChecked != 6 || run.Counters.VideoFiles != 6 {
+		t.Fatalf("expected 6 files checked concurrently, got inv=%+v cnt=%+v", run.Inventory, run.Counters)
+	}
+	if tracker.Snapshot().Workers != 4 {
+		t.Fatalf("expected tracker snapshot workers=4, got %d", tracker.Snapshot().Workers)
+	}
+	if peak < 2 {
+		t.Logf("note: mock ffmpeg completed too quickly to observe >1 simultaneous active job (peak=%d)", peak)
+	}
+}

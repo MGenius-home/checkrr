@@ -78,6 +78,7 @@ type Snapshot struct {
 	State           string            `json:"state"`
 	Trigger         string            `json:"trigger,omitempty"`
 	ReadOnly        bool              `json:"readonly"`
+	Workers         int               `json:"workers"`
 	StartedAt       *time.Time        `json:"startedAt,omitempty"`
 	InventoryDoneAt *time.Time        `json:"inventoryDoneAt,omitempty"`
 	ElapsedMs       int64             `json:"elapsedMs"`
@@ -96,6 +97,8 @@ type Tracker struct {
 	state           string
 	trigger         string
 	readOnly        bool
+	workers         int
+	useByteRate     bool
 	startedAt       time.Time
 	inventoryDoneAt *time.Time
 	inventory       InventoryProgress
@@ -116,11 +119,23 @@ func NewTracker(readOnly bool) *Tracker {
 	return &Tracker{
 		state:    StateIdle,
 		readOnly: readOnly,
+		workers:  1,
 		roots:    []RootProgress{},
 		rootIdx:  map[string]int{},
 		current:  []ActiveJob{},
 		recent:   []RecentOutcome{},
 	}
+}
+
+func (t *Tracker) ConfigureScan(workers int, useByteRate bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if workers < 1 {
+		workers = 1
+	}
+	t.workers = workers
+	t.useByteRate = useByteRate
+	t.version++
 }
 
 func (t *Tracker) SetReadOnly(readOnly bool) {
@@ -311,7 +326,7 @@ func (t *Tracker) FinishFile(path, root string, sizeBytes int64, wasKnown, wasDe
 			t.scan.BytesPerSec = math.Round(float64(t.scan.BytesProcessed) / elapsed)
 		}
 	}
-	t.scan.ETASec = t.estimator.EstimateSeconds(t.remKnown, t.remDeepFiles, t.remDeepBytes)
+	t.scan.ETASec = t.estimator.EstimateSeconds(t.remKnown, t.remDeepFiles, t.remDeepBytes, t.workers, t.useByteRate)
 
 	if idx, ok := t.rootIdx[root]; ok {
 		t.roots[idx].Processed++
@@ -387,6 +402,7 @@ func (t *Tracker) Snapshot() Snapshot {
 		State:     t.state,
 		Trigger:   t.trigger,
 		ReadOnly:  t.readOnly,
+		Workers:   t.workers,
 		Inventory: t.inventory,
 		Scan:      t.scan,
 		Counters:  t.counters,
