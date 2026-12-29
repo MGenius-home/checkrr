@@ -1,0 +1,16 @@
+.git
+.github
+webserver/node_modules
+webserver/build
+*.db
+*.db-*
+*.bolt.bak
+checkrr
+checkrr.yaml
+test-*.yaml
+badfiles.csv
+checkrr.log
+checkrr.log.json
+dist/
+screenshots/
+docs/

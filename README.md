@@ -43,6 +43,8 @@ For a single scan without waiting on cron:
 
 ## Docker
 
+Multi-arch images (`linux/amd64`, `linux/arm64`) are built and published automatically to GHCR on pushes to `main` and `v*` tags via [.github/workflows/ci-docker.yml](.github/workflows/ci-docker.yml).
+
 Mount your media libraries read-only (`:ro`):
 
 ```bash
@@ -51,7 +53,13 @@ docker run -d \
   -v /path/to/checkrr.yaml:/etc/checkrr.yaml:ro \
   -v /path/to/data:/data \
   -v /path/to/media:/media:ro \
-  checkrr -c /etc/checkrr.yaml
+  ghcr.io/mgenius-home/checkrr:latest -c /etc/checkrr.yaml
+```
+
+To build locally with the multi-stage [Dockerfile](Dockerfile) (no local Go or Node required):
+
+```bash
+docker build -t checkrr:local .
 ```
 
 ## License
