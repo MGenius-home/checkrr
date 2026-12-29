@@ -20,6 +20,7 @@ type payload struct {
 	Path        string `json:"path,omitempty"`
 	Title       string `json:"title,omitempty"`
 	Description string `json:"description,omitempty"`
+	Summary     any    `json:"summary,omitempty"`
 }
 
 func (n *Notifywebhook) FromConfig(config koanf.Koanf) {

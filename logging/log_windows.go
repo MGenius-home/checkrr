@@ -18,6 +18,7 @@ import (
 
 type Log struct {
 	loggers    []*log.Logger
+	hooks      []log.Hook
 	config     *koanf.Koanf
 	LastResort *log.Logger
 	Localizer  *i18n.Localizer
@@ -94,6 +95,9 @@ func (logger *Log) FromConfig(conf *koanf.Koanf, debug bool) {
 				}
 
 				l.SetOutput(out)
+				for _, h := range logger.hooks {
+					l.AddHook(h)
+				}
 
 				switch config.String("formatter") {
 				case "default":
@@ -125,6 +129,16 @@ func (logger Log) WithFields(fields log.Fields) *Entry {
 func (logger *Log) SetLevel(level log.Level) {
 	for _, logInstance := range logger.loggers {
 		logInstance.SetLevel(level)
+	}
+}
+
+func (logger *Log) AddHook(hook log.Hook) {
+	if hook == nil {
+		return
+	}
+	logger.hooks = append(logger.hooks, hook)
+	for _, logInstance := range logger.loggers {
+		logInstance.AddHook(hook)
 	}
 }
 

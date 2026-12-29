@@ -1,19 +1,24 @@
 lang: "en-us"
 checkrr:
-  checkpath: 
-    - "./test"
+  readonly: true
+  checkpath:
+    - "/media/"
   database: ./checkrr.db
-  debug: true
   cron: "@daily"
-  ignorehidden: true
-  ignorepaths:
-    - 'media/ignored'
+  ffprobe: true
   ignoreexts:
     - .txt
     - .nfo
-    - .nzb
-    - .url
-logs:
-  stdout:
-    out: stdout
-    formatter: default
+    - .srt
+arr:
+  enabled: false
+webserver:
+  port: 8585
+  baseurl: "/"
+  apikey: ""
+  apikey_readonly: ""
+  auth:
+    bypasscidrs: []
+  mcp:
+    enabled: false
+    allowwrite: false

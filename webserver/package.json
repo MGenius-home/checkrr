@@ -1,45 +1,28 @@
 {
-  "name": "checkrr",
-  "version": "0.1.0",
+  "name": "checkrr-ui",
+  "version": "1.0.0",
   "private": true,
-  "proxy": "http://localhost:4000",
-  "dependencies": {
-    "@emotion/react": "^11.14.0",
-    "@emotion/styled": "^11.14.1",
-    "@mui/icons-material": "^5.18.0",
-    "@mui/material": "^5.18.0",
-    "@mui/system": "^5.18.0",
-    "@mui/x-data-grid": "^6.20.4",
-    "chart.js": "^4.6.4",
-    "date-fns": "^2.30.0",
-    "react": "^18.3.1",
-    "react-chartjs-2": "^5.3.1",
-    "react-dom": "^18.3.1"
-  },
+  "type": "module",
   "scripts": {
+    "dev": "vite",
     "start": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "vite build"
   },
-  "eslintConfig": {
-    "extends": [
-      "react-app",
-      "react-app/jest"
-    ]
-  },
-  "browserslist": {
-    "production": [
-      ">0.2%",
-      "not dead",
-      "not op_mini all"
-    ],
-    "development": [
-      "last 1 chrome version",
-      "last 1 firefox version",
-      "last 1 safari version"
-    ]
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "recharts": "^2.15.0"
   },
   "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
     "@vitejs/plugin-react-swc": "^3.11.0",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.2",
     "vite": "^6.4.6"
   }
 }

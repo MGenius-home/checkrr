@@ -1,52 +1,56 @@
 package features
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/aetaric/checkrr/logging"
-	"github.com/knadh/koanf/v2"
-	"github.com/nicksnyder/go-i18n/v2/i18n"
-	"io"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/aetaric/checkrr/logging"
+	"github.com/aetaric/checkrr/store"
 	influxdb2 "github.com/influxdata/influxdb-client-go/v2"
 	"github.com/influxdata/influxdb-client-go/v2/api"
 	"github.com/jedib0t/go-pretty/v6/table"
+	"github.com/knadh/koanf/v2"
+	"github.com/nicksnyder/go-i18n/v2/i18n"
 	log "github.com/sirupsen/logrus"
-	bolt "go.etcd.io/bbolt"
 )
 
+// Stats handles optional external telemetry sinks (InfluxDB, Splunk) and the
+// end-of-run summary table. Primary persistence lives in the SQLite store.
 type Stats struct {
-	influxdb1         influxdb2.Client     `json:"-"`
-	writeAPI1         api.WriteAPIBlocking `json:"-"`
-	influxdb2         influxdb2.Client     `json:"-"`
-	writeAPI2         api.WriteAPIBlocking `json:"-"`
-	config            koanf.Koanf          `json:"-"`
-	Log               logging.Log          `json:"-"`
-	splunk            Splunk               `json:"-"`
-	splunkConfigured  bool                 `json:"-"`
-	pending           sync.WaitGroup       `json:"-"`
-	SonarrSubmissions uint64               `json:"sonarrSubmissions"`
-	RadarrSubmissions uint64               `json:"radarrSubmissions"`
-	LidarrSubmissions uint64               `json:"lidarrSubmissions"`
-	FilesChecked      uint64               `json:"filesChecked"`
-	HashMatches       uint64               `json:"hashMatches"`
-	HashMismatches    uint64               `json:"hashMismatches"`
-	VideoFiles        uint64               `json:"videoFiles"`
-	AudioFiles        uint64               `json:"audioFiles"`
-	UnknownFileCount  uint64               `json:"unknownFileCount"`
-	NonVideo          uint64               `json:"nonVideo"`
-	Running           bool                 `json:"running"`
-	startTime         time.Time            `json:"-"`
-	endTime           time.Time            `json:"-"`
-	Diff              time.Duration        `json:"timeDiff"`
-	DB                *bolt.DB             `json:"-"`
-	Localizer         *i18n.Localizer      `json:"-"`
+	influxdb1         influxdb2.Client `json:"-"`
+	writeAPI1         api.WriteAPI     `json:"-"`
+	influxdb2         influxdb2.Client `json:"-"`
+	writeAPI2         api.WriteAPI     `json:"-"`
+	config            *koanf.Koanf     `json:"-"`
+	Log               logging.Log      `json:"-"`
+	splunk            Splunk           `json:"-"`
+	splunkConfigured  bool             `json:"-"`
+	pending           sync.WaitGroup   `json:"-"`
+	SonarrSubmissions uint64           `json:"sonarrSubmissions"`
+	RadarrSubmissions uint64           `json:"radarrSubmissions"`
+	LidarrSubmissions uint64           `json:"lidarrSubmissions"`
+	FilesChecked      uint64           `json:"filesChecked"`
+	HashMatches       uint64           `json:"hashMatches"`
+	HashMismatches    uint64           `json:"hashMismatches"`
+	VideoFiles        uint64           `json:"videoFiles"`
+	AudioFiles        uint64           `json:"audioFiles"`
+	UnknownFileCount  uint64           `json:"unknownFileCount"`
+	NonVideo          uint64           `json:"nonVideo"`
+	Corrupt           uint64           `json:"corrupt"`
+	Suspect           uint64           `json:"suspect"`
+	Policy            uint64           `json:"policy"`
+	Permission        uint64           `json:"permission"`
+	Vanished          uint64           `json:"vanished"`
+	Running           bool             `json:"running"`
+	startTime         time.Time        `json:"-"`
+	endTime           time.Time        `json:"-"`
+	Diff              time.Duration    `json:"timeDiff"`
+	Localizer         *i18n.Localizer  `json:"-"`
 }
 
 type SplunkStats struct {
@@ -73,215 +77,118 @@ type Splunk struct {
 	token   string
 }
 
-func (s *Stats) FromConfig(config koanf.Koanf) {
+func (s *Stats) FromConfig(config *koanf.Koanf) {
+	if config == nil {
+		return
+	}
 	s.config = config
 	if len(config.Cut("influxdb1").Keys()) != 0 {
 		influx := config.Cut("influxdb1")
-
-		var token string
+		token := ""
 		if influx.String("user") != "" {
 			token = fmt.Sprintf("%s:%s", influx.String("user"), influx.String("pass"))
-		} else {
-			token = ""
 		}
-
 		s.influxdb1 = influxdb2.NewClient(influx.String("url"), token)
-		s.writeAPI1 = s.influxdb1.WriteAPIBlocking("", influx.String("bucket"))
-		s.writeAPI1.EnableBatching()
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "StatsEnabled",
-			TemplateData: map[string]interface{}{
-				"System": "InfluxDB 1.x",
-			},
-		})
-		s.Log.WithFields(log.Fields{"startup": true, "influxdb": "enabled"}).Info(message)
+		s.writeAPI1 = s.influxdb1.WriteAPI("", influx.String("bucket"))
+		s.Log.WithFields(log.Fields{"startup": true, "influxdb": "enabled"}).Info(s.loc("StatsEnabled", "InfluxDB 1.x"))
 	}
 	if len(config.Cut("influxdb2").Keys()) != 0 {
 		influx := config.Cut("influxdb2")
 		s.influxdb2 = influxdb2.NewClient(influx.String("url"), influx.String("token"))
-		s.writeAPI2 = s.influxdb2.WriteAPIBlocking(influx.String("org"), influx.String("bucket"))
-		s.writeAPI2.EnableBatching()
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "StatsEnabled",
-			TemplateData: map[string]interface{}{
-				"System": "InfluxDB 2.x",
-			},
-		})
-		s.Log.WithFields(log.Fields{"startup": true, "influxdb": "enabled"}).Info(message)
+		s.writeAPI2 = s.influxdb2.WriteAPI(influx.String("org"), influx.String("bucket"))
+		s.Log.WithFields(log.Fields{"startup": true, "influxdb": "enabled"}).Info(s.loc("StatsEnabled", "InfluxDB 2.x"))
 	}
 	if len(config.Cut("splunk").Keys()) != 0 {
 		splunk := config.Cut("splunk")
 		s.splunk = Splunk{address: splunk.String("address"), token: splunk.String("token")}
 		s.splunkConfigured = true
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "StatsEnabled",
-			TemplateData: map[string]interface{}{
-				"System": "Splunk",
-			},
-		})
-		s.Log.WithFields(log.Fields{"startup": true, "splunk stats": "enabled"}).Info(message)
+		s.Log.WithFields(log.Fields{"startup": true, "splunk stats": "enabled"}).Info(s.loc("StatsEnabled", "Splunk"))
 	}
+}
+
+func (s *Stats) SyncFromCounters(c store.RunCounters) {
+	s.FilesChecked = c.FilesChecked
+	s.HashMatches = c.HashMatches
+	s.HashMismatches = c.HashMismatches
+	s.SonarrSubmissions = c.SonarrSubmissions
+	s.RadarrSubmissions = c.RadarrSubmissions
+	s.LidarrSubmissions = c.LidarrSubmissions
+	s.VideoFiles = c.VideoFiles
+	s.AudioFiles = c.AudioFiles
+	s.NonVideo = c.NonVideo
+	s.UnknownFileCount = c.UnknownFileCount
+	s.Corrupt = c.Corrupt
+	s.Suspect = c.Suspect
+	s.Policy = c.Policy
+	s.Permission = c.Permission
+	s.Vanished = c.Vanished
 }
 
 func (s *Stats) Start() {
 	s.startTime = time.Now()
 	s.Running = true
-	// Update stats DB
-	err := s.DB.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("Checkrr-stats"))
-		marshal, er := json.Marshal(s)
-		if er != nil {
-			return er
-		}
-		err := b.Put([]byte("current-stats"), marshal)
-		return err
-	})
-	if err != nil {
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "DBFailure",
-			TemplateData: map[string]interface{}{
-				"Error": err.Error(),
-			},
-		})
-		s.Log.WithFields(log.Fields{"Module": "Stats", "DB Update": "Failure"}).Warn(message)
-	}
 }
 
 func (s *Stats) Stop() {
 	s.endTime = time.Now()
 	s.Diff = s.endTime.Sub(s.startTime)
 	s.Running = false
-	// Update stats DB
-	err := s.DB.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("Checkrr-stats"))
-		marshal, er := json.Marshal(s)
-		if er != nil {
-			return er
-		}
-		err := b.Put([]byte("current-stats"), marshal)
-		return err
-	})
-	if err != nil {
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "DBFailure",
-			TemplateData: map[string]interface{}{
-				"Error": err.Error(),
-			},
-		})
-		s.Log.WithFields(log.Fields{"Module": "Stats", "DB Update": "Failure"}).Warn(message)
+	s.flushExternal()
+}
+
+func (s *Stats) flushExternal() {
+	now := time.Now()
+	fields := map[string]any{
+		"FilesChecked":      float64(s.FilesChecked),
+		"HashMatches":       float64(s.HashMatches),
+		"HashMismatches":    float64(s.HashMismatches),
+		"SonarrSubmissions": float64(s.SonarrSubmissions),
+		"RadarrSubmissions": float64(s.RadarrSubmissions),
+		"LidarrSubmissions": float64(s.LidarrSubmissions),
+		"VideoFiles":        float64(s.VideoFiles),
+		"AudioFiles":        float64(s.AudioFiles),
+		"NonVideo":          float64(s.NonVideo),
+		"UnknownFiles":      float64(s.UnknownFileCount),
+		"Corrupt":           float64(s.Corrupt),
+		"Suspect":           float64(s.Suspect),
+		"Policy":            float64(s.Policy),
+		"Permission":        float64(s.Permission),
+		"Vanished":          float64(s.Vanished),
 	}
-	err = s.DB.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("Checkrr-stats"))
-		marshal, er := json.Marshal(s)
-		if er != nil {
-			return er
-		}
-		now := time.Now().UTC()
-		err := b.Put([]byte(now.Format(time.RFC3339)), marshal)
-		return err
-	})
-	if err != nil {
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "DBFailure",
-			TemplateData: map[string]interface{}{
-				"Error": err.Error(),
-			},
-		})
-		s.Log.WithFields(log.Fields{"Module": "Stats", "DB Update": "Failure"}).Warn(message)
-	}
-}
-
-// Wait for any stats still on their way to splunk
-func (s *Stats) Wait() {
-	s.pending.Wait()
-}
-
-func (s *Stats) Render() {
-	t := table.NewWriter()
-	t.SetOutputMirror(os.Stdout)
-	filesChecked := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsFilesChecked",
-	})
-	hashMatches := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsHashMatches",
-	})
-	hashMismatches := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsHashMismatches",
-	})
-	sonarrSubmissions := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsSonarrSubmissions",
-	})
-	radarrSubmissions := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsRadarrSubmissions",
-	})
-	lidarrSubmissions := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsLidarrSubmissions",
-	})
-	videoFiles := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsVideoFiles",
-	})
-	audioFiles := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsAudioFiles",
-	})
-	nonVideo := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsOtherFiles",
-	})
-	unknownFileCount := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsUnknownFiles",
-	})
-	diff := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "StatsTimeDiff",
-	})
-	t.AppendRows([]table.Row{
-		{filesChecked, s.FilesChecked},
-		{hashMatches, s.HashMatches},
-		{hashMismatches, s.HashMismatches},
-		{sonarrSubmissions, s.SonarrSubmissions},
-		{radarrSubmissions, s.RadarrSubmissions},
-		{lidarrSubmissions, s.LidarrSubmissions},
-		{videoFiles, s.VideoFiles},
-		{audioFiles, s.AudioFiles},
-		{nonVideo, s.NonVideo},
-		{unknownFileCount, s.UnknownFileCount},
-		{diff, s.Diff},
-	})
-	t.Render()
-}
-
-func (s *Stats) Write(field string, count uint64) {
-	// Send to influxdb if enabled
 	if s.writeAPI1 != nil {
-		p := influxdb2.NewPointWithMeasurement("checkrr").
-			AddField(field, float64(count)).
-			SetTime(time.Now())
-		err := s.writeAPI1.WritePoint(context.Background(), p)
-		if err != nil {
-			s.Log.Error(err.Error())
-		}
+		s.writeAPI1.WritePoint(influxdb2.NewPoint("checkrr", nil, fields, now))
+		s.writeAPI1.Flush()
 	}
 	if s.writeAPI2 != nil {
-		p := influxdb2.NewPointWithMeasurement("checkrr").
-			AddField(field, float64(count)).
-			SetTime(time.Now())
-		err := s.writeAPI2.WritePoint(context.Background(), p)
-		if err != nil {
-			s.Log.Error(err.Error())
-		}
+		s.writeAPI2.WritePoint(influxdb2.NewPoint("checkrr", nil, fields, now))
+		s.writeAPI2.Flush()
 	}
-	// Send to splunk if configured
 	if s.splunkConfigured {
-		t := time.Now().Unix()
-		splunkfields := SplunkFields{FilesChecked: s.FilesChecked, HashMatches: s.HashMatches, HashMismatches: s.HashMismatches,
-			SonarrSubmissions: s.SonarrSubmissions, RadarrSubmissions: s.RadarrSubmissions, LidarrSubmissions: s.LidarrSubmissions,
-			VideoFiles: s.VideoFiles, NonVideo: s.NonVideo, AudioFiles: s.AudioFiles, UnknownFileCount: s.UnknownFileCount}
-		splunkstats := SplunkStats{Event: "metric", Time: t, Fields: &splunkfields}
+		splunkstats := SplunkStats{
+			Event: "metric",
+			Time:  now.Unix(),
+			Fields: &SplunkFields{
+				FilesChecked:      s.FilesChecked,
+				HashMatches:       s.HashMatches,
+				HashMismatches:    s.HashMismatches,
+				SonarrSubmissions: s.SonarrSubmissions,
+				RadarrSubmissions: s.RadarrSubmissions,
+				LidarrSubmissions: s.LidarrSubmissions,
+				VideoFiles:        s.VideoFiles,
+				NonVideo:          s.NonVideo,
+				AudioFiles:        s.AudioFiles,
+				UnknownFileCount:  s.UnknownFileCount,
+			},
+		}
 		s.pending.Add(1)
-		go func(splunkstats SplunkStats) {
+		go func(payload SplunkStats) {
 			defer s.pending.Done()
 			client := &http.Client{Timeout: 10 * time.Second}
-			j, _ := json.Marshal(splunkstats)
-			var data = strings.NewReader(string(j))
-			req, err := http.NewRequest("POST", s.splunk.address, data)
+			j, err := json.Marshal(payload)
+			if err != nil {
+				return
+			}
+			req, err := http.NewRequest("POST", s.splunk.address, bytes.NewReader(j))
 			if err != nil {
 				s.Log.Warn(err)
 				return
@@ -290,41 +197,68 @@ func (s *Stats) Write(field string, count uint64) {
 			resp, err := client.Do(req)
 			if err != nil {
 				s.Log.Warn(err)
+				return
 			}
-			if resp != nil && resp.StatusCode != 200 {
-				message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-					MessageID: "DBFailure",
-					TemplateData: map[string]interface{}{
-						"Code": resp.StatusCode,
-					},
-				})
-				s.Log.Warn(message)
-				defer func(Body io.ReadCloser) {
-					err := Body.Close()
-					if err != nil {
-						s.Log.Error(err.Error())
-					}
-				}(resp.Body)
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				s.Log.Warnf("Received %d status code from Splunk", resp.StatusCode)
 			}
 		}(splunkstats)
 	}
-	// Update stats DB
-	err := s.DB.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("Checkrr-stats"))
-		json, er := json.Marshal(s)
-		if er != nil {
-			return er
-		}
-		err := b.Put([]byte("current-stats"), json)
-		return err
+}
+
+func (s *Stats) Wait() {
+	s.pending.Wait()
+	if s.influxdb1 != nil {
+		s.influxdb1.Close()
+	}
+	if s.influxdb2 != nil {
+		s.influxdb2.Close()
+	}
+}
+
+func (s *Stats) Render() {
+	t := table.NewWriter()
+	t.SetOutputMirror(os.Stdout)
+	t.AppendRows([]table.Row{
+		{s.label("StatsFilesChecked", "Files Checked"), s.FilesChecked},
+		{s.label("StatsHashMatches", "Hash Matches"), s.HashMatches},
+		{s.label("StatsHashMismatches", "Hashes Mismatched"), s.HashMismatches},
+		{s.label("StatsVideoFiles", "Video Files"), s.VideoFiles},
+		{s.label("StatsAudioFiles", "Audio Files"), s.AudioFiles},
+		{s.label("StatsOtherFiles", "Text or Other Files"), s.NonVideo},
+		{s.label("StatsUnknownFiles", "Unknown Files"), s.UnknownFileCount},
+		{"Corrupt Findings", s.Corrupt},
+		{"Suspect Findings", s.Suspect},
+		{"Policy Findings", s.Policy},
+		{"Permission Errors", s.Permission},
+		{"Vanished Files", s.Vanished},
+		{s.label("StatsTimeDiff", "Elapsed Time"), s.Diff.Round(time.Millisecond)},
+	})
+	t.Render()
+}
+
+func (s *Stats) loc(id, system string) string {
+	if s.Localizer == nil {
+		return "Sending stats data to " + system
+	}
+	msg, err := s.Localizer.Localize(&i18n.LocalizeConfig{
+		MessageID:    id,
+		TemplateData: map[string]any{"System": system},
 	})
 	if err != nil {
-		message := s.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "DBFailure",
-			TemplateData: map[string]interface{}{
-				"Error": err.Error(),
-			},
-		})
-		s.Log.WithFields(log.Fields{"Module": "Stats", "DB Update": "Failure"}).Warn(message)
+		return "Sending stats data to " + system
 	}
+	return msg
+}
+
+func (s *Stats) label(id, fallback string) string {
+	if s.Localizer == nil {
+		return fallback
+	}
+	msg, err := s.Localizer.Localize(&i18n.LocalizeConfig{MessageID: id})
+	if err != nil || msg == "" {
+		return fallback
+	}
+	return msg
 }

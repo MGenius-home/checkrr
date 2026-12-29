@@ -4,7 +4,7 @@ test/
 *.db
 checkrr.yaml
 test-*.yaml
-checkrr
+/checkrr
 .vscode
 badfiles.csv
 checkrr.log

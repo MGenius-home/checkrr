@@ -1,53 +1,116 @@
 package check
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"math"
-	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/aetaric/checkrr/logging"
-	"github.com/knadh/koanf/v2"
-	"github.com/nicksnyder/go-i18n/v2/i18n"
-
 	"github.com/aetaric/checkrr/connections"
+	"github.com/aetaric/checkrr/events"
 	"github.com/aetaric/checkrr/features"
-	"github.com/aetaric/checkrr/hidden"
+	"github.com/aetaric/checkrr/logging"
 	"github.com/aetaric/checkrr/notifications"
+	"github.com/aetaric/checkrr/progress"
+	"github.com/aetaric/checkrr/store"
 	"github.com/h2non/filetype"
 	"github.com/h2non/filetype/matchers"
-	"github.com/kalafut/imohash"
+	"github.com/knadh/koanf/v2"
+	"github.com/nicksnyder/go-i18n/v2/i18n"
 	log "github.com/sirupsen/logrus"
-	bolt "go.etcd.io/bbolt"
-	"gopkg.in/vansante/go-ffprobe.v2"
 )
 
 var (
-	// acceptedFFmpegHwaccel is used to sanitize configuration
+	// acceptedFFmpegHwaccel is used to sanitize configuration.
 	// Values from: https://trac.ffmpeg.org/wiki/HWAccelIntro#PlatformAPIAvailability
-	// Note: We do not accept auto here, as we need to set a proper
-	// hwaccel_output_format and there is no auto.
 	acceptedFFmpegHwaccel = []string{
 		"none", "amf", "opencl", "vaapi", "vdpau", "vulkan", "cuda", "qsv",
 	}
+
+	ErrScanRunning = errors.New("a scan is already running")
+	ErrNotRunning  = errors.New("no scan is currently running")
+	ErrInvalidPath = errors.New("path is outside configured checkpath roots")
 )
+
+type ScanOptions struct {
+	Trigger string
+	Paths   []string
+}
+
+type RecheckResult struct {
+	Path     string         `json:"path"`
+	Outcome  string         `json:"outcome"`
+	Resolved bool           `json:"resolved"`
+	Finding  *store.Finding `json:"finding,omitempty"`
+	Duration int64          `json:"durationMs"`
+	ReadOnly bool           `json:"readonly"`
+}
+
+type ConnectionStatus struct {
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Address   string `json:"address,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	Reachable bool   `json:"reachable"`
+	Mode      string `json:"mode"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+type ConfigSummary struct {
+	ReadOnly           bool     `json:"readonly"`
+	ArrEnabled         bool     `json:"arrEnabled"`
+	CheckPaths         []string `json:"checkPaths"`
+	IgnoreExts         []string `json:"ignoreExts"`
+	IgnorePaths        []string `json:"ignorePaths"`
+	IgnoreHidden       bool     `json:"ignoreHidden"`
+	RequireAudio       bool     `json:"requireAudio"`
+	FFProbe            bool     `json:"ffprobe"`
+	FFMpegQuick        bool     `json:"ffmpegQuick"`
+	FFMpegQuickSeconds int64    `json:"ffmpegQuickSeconds"`
+	FFMpegQuickWindows int64    `json:"ffmpegQuickWindows"`
+	FFMpegQuickConfirm bool     `json:"ffmpegQuickConfirm"`
+	FFMpegFull         bool     `json:"ffmpegFull"`
+	FFMpegHwaccel      string   `json:"ffmpegHwaccel"`
+	RemoveVideo        []string `json:"removeVideo"`
+	RemoveAudio        []string `json:"removeAudio"`
+	RemoveLang         []string `json:"removeLang"`
+	RemoveSubtitle     []string `json:"removeSubtitle"`
+	ProgressLogPct     int      `json:"progressLogPct"`
+	Notifiers          []string `json:"notifiers"`
+}
+
+type MediaMeta struct {
+	MediaType     string
+	Container     string
+	VideoCodec    string
+	AudioCodec    string
+	Width         int
+	Height        int
+	DurationSec   int64
+	StatedRuntime float64
+}
+
+type BadFile struct {
+	FileExt   string `json:"fileExt"`
+	Reacquire bool   `json:"reacquire"`
+	Service   string `json:"service"`
+	Date      int64  `json:"date"`
+	Reason    string `json:"reason"`
+	Size      int64  `json:"size,omitempty"`
+	Runtime   int64  `json:"runtime,omitempty"`
+}
 
 type Checkrr struct {
 	Stats                     features.Stats
-	DB                        *bolt.DB
+	Store                     *store.Store
+	Progress                  *progress.Tracker
+	Bus                       *events.Bus
 	Running                   bool
 	csv                       features.CSV
 	notifications             notifications.Notifications
@@ -60,6 +123,7 @@ type Checkrr struct {
 	removeAudio               []string
 	removeLang                []string
 	removeSubtitle            []string
+	checkPaths                []string
 	ignoreHidden              bool
 	requireAudio              bool
 	ffProbe                   bool
@@ -71,1343 +135,838 @@ type Checkrr struct {
 	ffMpegHwaccel             string
 	ffMpegHwaccelDevice       string
 	ffMpegHwaccelOutputFormat string
+	readOnly                  bool
+	arrEnabled                bool
+	progressLogPct            int
 	FullConfig                *koanf.Koanf
 	config                    *koanf.Koanf
 	Chan                      *chan []string
 	Logger                    *logging.Log
 	Localizer                 *i18n.Localizer
+
+	runMu       sync.Mutex
+	activeRunID string
+	cancelFn    context.CancelFunc
+	runDone     chan struct{}
+	cfgMu       sync.RWMutex
+
+	connCacheMu sync.Mutex
+	connCache   []ConnectionStatus
+	connCacheAt time.Time
 }
 
-func (c *Checkrr) Run() {
+func (c *Checkrr) FromConfig(conf *koanf.Koanf) {
+	c.cfgMu.Lock()
+	defer c.cfgMu.Unlock()
 
-	// Prevent multiple checkrr goroutines from running
-	if !c.Running {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckDebugMultiRun",
-		})
-		c.Logger.Debug(message)
-		c.Running = true
-	} else {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckMultiRunError",
-		})
-		c.Logger.Error(message)
+	c.config = conf
+	if conf == nil {
+		c.readOnly = true
+		c.arrEnabled = false
 		return
 	}
 
-	c.Stats = features.Stats{Log: *c.Logger, DB: c.DB, Localizer: c.Localizer}
-	c.Stats.FromConfig(*c.FullConfig.Cut("stats"))
+	// Strictly read-only unless explicitly opted out.
+	c.readOnly = !conf.Exists("readonly") || conf.Bool("readonly")
+	c.arrEnabled = c.FullConfig != nil && c.FullConfig.Bool("arr.enabled")
+	c.checkPaths = conf.Strings("checkpath")
+	c.ignoreExts = conf.Strings("ignoreexts")
+	c.ignorePaths = conf.Strings("ignorepaths")
+	c.removeVideo = conf.Strings("removevideo")
+	c.removeAudio = conf.Strings("removeaudio")
+	c.removeLang = conf.Strings("removelang")
+	c.removeSubtitle = conf.Strings("removesubtitle")
+	c.ignoreHidden = conf.Bool("ignorehidden")
+	c.requireAudio = conf.Bool("requireaudio")
+	c.ffMpegFull = conf.Bool("ffmpeg-full")
+	c.ffMpegQuick = conf.Bool("ffmpeg-quick")
+	c.ffMpegQuickSeconds = conf.Int64("ffmpeg-quick-seconds")
+	c.ffMpegQuickWindows = conf.Int64("ffmpeg-quick-windows")
+	c.ffMpegQuickConfirm = conf.Bool("ffmpeg-quick-confirm")
+	c.ffMpegHwaccel = conf.String("ffmpeg-hwaccel")
+	c.ffMpegHwaccelDevice = conf.String("ffmpeg-hwaccel-device")
+	c.ffMpegHwaccelOutputFormat = conf.String("ffmpeg-hwaccel-output-format")
+	c.ffProbe = conf.Bool("ffprobe")
+	if !conf.Exists("progresslog") {
+		c.progressLogPct = 5
+	} else {
+		c.progressLogPct = conf.Int("progresslog")
+	}
 
-	// Connect to Sonarr, Radarr, and Lidarr
-	c.connectServices()
+	if c.Progress != nil {
+		c.Progress.SetReadOnly(c.readOnly)
+	}
 
-	// Connect to notifications
+	c.connCacheMu.Lock()
+	c.connCacheAt = time.Time{}
+	c.connCacheMu.Unlock()
+}
+
+func (c *Checkrr) IsReadOnly() bool {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.readOnly
+}
+
+func (c *Checkrr) IsArrEnabled() bool {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.arrEnabled
+}
+
+func (c *Checkrr) IsRunning() bool {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.Running
+}
+
+func (c *Checkrr) ActiveRunID() string {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.activeRunID
+}
+
+func (c *Checkrr) ConfiguredPaths() []string {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	out := make([]string, len(c.checkPaths))
+	copy(out, c.checkPaths)
+	return out
+}
+
+func (c *Checkrr) ConfigSummary() ConfigSummary {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	hw := c.ffMpegHwaccel
+	if hw == "" {
+		hw = "none"
+	}
+	return ConfigSummary{
+		ReadOnly:           c.readOnly,
+		ArrEnabled:         c.arrEnabled,
+		CheckPaths:         copyStrings(c.checkPaths),
+		IgnoreExts:         copyStrings(c.ignoreExts),
+		IgnorePaths:        copyStrings(c.ignorePaths),
+		IgnoreHidden:       c.ignoreHidden,
+		RequireAudio:       c.requireAudio,
+		FFProbe:            c.ffProbe,
+		FFMpegQuick:        c.ffMpegQuick,
+		FFMpegQuickSeconds: c.ffMpegQuickSeconds,
+		FFMpegQuickWindows: c.ffMpegQuickWindows,
+		FFMpegQuickConfirm: c.ffMpegQuickConfirm,
+		FFMpegFull:         c.ffMpegFull,
+		FFMpegHwaccel:      hw,
+		RemoveVideo:        copyStrings(c.removeVideo),
+		RemoveAudio:        copyStrings(c.removeAudio),
+		RemoveLang:         copyStrings(c.removeLang),
+		RemoveSubtitle:     copyStrings(c.removeSubtitle),
+		ProgressLogPct:     c.progressLogPct,
+		Notifiers:          c.NotifierNames(),
+	}
+}
+
+func (c *Checkrr) NotifierNames() []string {
+	if c.FullConfig == nil {
+		return []string{}
+	}
+	nc := c.FullConfig.Cut("notifications")
+	if nc == nil {
+		return []string{}
+	}
+	seen := map[string]bool{}
+	names := []string{}
+	for _, k := range nc.Keys() {
+		name := strings.Split(k, ".")[0]
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// ValidateScopedPaths verifies every requested path resolves inside one of the
+// configured checkpath roots and exists on disk.
+func (c *Checkrr) ValidateScopedPaths(paths []string) ([]string, error) {
+	roots := c.ConfiguredPaths()
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("%w: no checkpath configured", ErrInvalidPath)
+	}
+
+	resolvedRoots := make([]string, 0, len(roots))
+	for _, r := range roots {
+		abs, err := resolvePath(r)
+		if err != nil {
+			continue
+		}
+		resolvedRoots = append(resolvedRoots, abs)
+	}
+
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		if strings.TrimSpace(raw) == "" {
+			return nil, fmt.Errorf("%w: empty path", ErrInvalidPath)
+		}
+		if _, err := os.Stat(raw); err != nil {
+			return nil, fmt.Errorf("%w: %s (%v)", ErrInvalidPath, raw, err)
+		}
+		abs, err := resolvePath(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidPath, raw)
+		}
+		allowed := false
+		for _, root := range resolvedRoots {
+			if isWithinRoot(abs, root) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("%w: %s", ErrInvalidPath, raw)
+		}
+		out = append(out, abs)
+	}
+	return out, nil
+}
+
+func resolvePath(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(realPath), nil
+	}
+	return abs, nil
+}
+
+func isWithinRoot(target, root string) bool {
+	target = filepath.Clean(target)
+	root = filepath.Clean(root)
+	if target == root {
+		return true
+	}
+	if root == string(filepath.Separator) {
+		return strings.HasPrefix(target, root)
+	}
+	return strings.HasPrefix(target, root+string(filepath.Separator))
+}
+
+func matchRoot(path string, roots []string) string {
+	best := ""
+	cleanPath := filepath.Clean(path)
+	for _, r := range roots {
+		cleanRoot := filepath.Clean(r)
+		if isWithinRoot(cleanPath, cleanRoot) && len(cleanRoot) > len(best) {
+			best = r
+		}
+	}
+	if best == "" && len(roots) > 0 {
+		return roots[0]
+	}
+	return best
+}
+
+// Run satisfies cron.Job.
+func (c *Checkrr) Run() {
+	_, err := c.Start(context.Background(), ScanOptions{Trigger: "cron"})
+	if err != nil && !errors.Is(err, ErrScanRunning) && c.Logger != nil {
+		c.Logger.Error(err.Error())
+	}
+}
+
+// Start runs a scan synchronously, returning its RunID once completed or cancelled.
+func (c *Checkrr) Start(ctx context.Context, opts ScanOptions) (string, error) {
+	runID, runCtx, doneCh, roots, scoped, err := c.prepareRun(ctx, opts)
+	if err != nil {
+		return "", err
+	}
+	c.executeRun(runCtx, runID, opts.Trigger, roots, scoped, doneCh)
+	return runID, nil
+}
+
+// StartAsync acquires the run lock, creates the run record, and runs the scan in a goroutine.
+func (c *Checkrr) StartAsync(ctx context.Context, opts ScanOptions) (string, error) {
+	runID, runCtx, doneCh, roots, scoped, err := c.prepareRun(ctx, opts)
+	if err != nil {
+		return "", err
+	}
+	go c.executeRun(runCtx, runID, opts.Trigger, roots, scoped, doneCh)
+	return runID, nil
+}
+
+func (c *Checkrr) Cancel() error {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	if !c.Running || c.cancelFn == nil {
+		return ErrNotRunning
+	}
+	if c.Progress != nil {
+		c.Progress.MarkCancelling()
+	}
+	c.cancelFn()
+	return nil
+}
+
+// Wait blocks until any active scan finishes or ctx is cancelled.
+func (c *Checkrr) Wait(ctx context.Context) error {
+	c.runMu.Lock()
+	ch := c.runDone
+	c.runMu.Unlock()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Checkrr) prepareRun(parent context.Context, opts ScanOptions) (string, context.Context, chan struct{}, []string, bool, error) {
+	if opts.Trigger == "" {
+		opts.Trigger = "manual"
+	}
+	scoped := len(opts.Paths) > 0
+	roots := c.ConfiguredPaths()
+	if scoped {
+		validated, err := c.ValidateScopedPaths(opts.Paths)
+		if err != nil {
+			return "", nil, nil, nil, false, err
+		}
+		roots = validated
+	}
+
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	if c.Running {
+		msg := c.localize("CheckMultiRunError", nil, "Tried to run more than one check at a time.")
+		if c.Logger != nil {
+			c.Logger.Error(msg)
+		}
+		return "", nil, nil, nil, false, ErrScanRunning
+	}
+
+	if c.Logger != nil {
+		c.Logger.Debug(c.localize("CheckDebugMultiRun", nil, "Setting Lock to prevent multi-runs"))
+	}
+
+	now := time.Now().UTC()
+	runID := store.NewULID(now)
+	runCtx, cancel := context.WithCancel(parent)
+	doneCh := make(chan struct{})
+
+	c.Running = true
+	c.activeRunID = runID
+	c.cancelFn = cancel
+	c.runDone = doneCh
+
+	if c.Progress != nil {
+		c.Progress.BeginRun(runID, opts.Trigger, c.IsReadOnly(), roots)
+	}
+	if c.Store != nil {
+		_ = c.Store.CreateRun(store.RunRecord{
+			ID:        runID,
+			Trigger:   opts.Trigger,
+			Status:    store.RunStatusRunning,
+			ReadOnly:  c.IsReadOnly(),
+			Paths:     roots,
+			StartedAt: now,
+		})
+		if ev, err := c.Store.AppendEvent("run.started", runID, map[string]any{
+			"runId":    runID,
+			"trigger":  opts.Trigger,
+			"readonly": c.IsReadOnly(),
+			"paths":    roots,
+		}); err == nil && c.Bus != nil {
+			c.Bus.Publish(ev.Type, ev.Seq, ev.Payload)
+		}
+	} else if c.Bus != nil {
+		c.Bus.Publish("run.started", 0, map[string]any{
+			"runId":    runID,
+			"trigger":  opts.Trigger,
+			"readonly": c.IsReadOnly(),
+			"paths":    roots,
+		})
+	}
+
+	return runID, runCtx, doneCh, roots, scoped, nil
+}
+
+func (c *Checkrr) executeRun(ctx context.Context, runID, trigger string, roots []string, scoped bool, doneCh chan struct{}) {
+	startedAt := time.Now().UTC()
+	var runErr error
+
+	defer func() {
+		c.runMu.Lock()
+		c.Running = false
+		c.activeRunID = ""
+		if c.cancelFn != nil {
+			c.cancelFn()
+			c.cancelFn = nil
+		}
+		c.runDone = nil
+		c.runMu.Unlock()
+		close(doneCh)
+
+		if c.Progress != nil {
+			c.Progress.FinishRun()
+		}
+		if c.Chan != nil {
+			select {
+			case *c.Chan <- []string{"time"}:
+			default:
+			}
+		}
+	}()
+
+	// Refresh runtime settings snapshot for this run.
+	if c.config != nil {
+		c.FromConfig(c.config)
+	}
+
+	var statsLog logging.Log
+	if c.Logger != nil {
+		statsLog = *c.Logger
+	}
+	c.Stats = features.Stats{Log: statsLog, Localizer: c.Localizer}
+	if c.FullConfig != nil {
+		c.Stats.FromConfig(c.FullConfig.Cut("stats"))
+	}
+
+	// Only connect to *arr services if explicitly enabled.
+	c.sonarr = nil
+	c.radarr = nil
+	c.lidarr = nil
+	if c.IsArrEnabled() {
+		c.connectServices()
+	} else if c.Logger != nil {
+		c.Logger.WithFields(log.Fields{"readonly": c.IsReadOnly(), "arr.enabled": false}).Info("Skipping *arr connections (arr.enabled is false)")
+	}
+
 	c.connectNotifications()
 
-	// Setup CSV writer
-	if c.config.String("csvfile") != "" {
+	if c.config != nil && c.config.String("csvfile") != "" && c.Logger != nil {
 		c.csv = features.CSV{FilePath: c.config.String("csvfile"), Log: c.Logger, Localizer: c.Localizer}
 		c.csv.Open()
+		defer c.csv.Close()
 	}
 
-	c.ignoreExts = c.config.Strings("ignoreexts")
-	c.ignorePaths = c.config.Strings("ignorepaths")
-	c.removeVideo = c.config.Strings("removevideo")
-	c.removeAudio = c.config.Strings("removeaudio")
-	c.removeLang = c.config.Strings("removelang")
-	c.removeSubtitle = c.config.Strings("removesubtitle")
-	c.ignoreHidden = c.config.Bool("ignorehidden")
-	c.requireAudio = c.config.Bool("requireaudio")
-	c.ffMpegFull = c.config.Bool("ffmpeg-full")
-	c.ffMpegQuick = c.config.Bool("ffmpeg-quick")
-	c.ffMpegQuickSeconds = c.config.Int64("ffmpeg-quick-seconds")
-	c.ffMpegQuickWindows = c.config.Int64("ffmpeg-quick-windows")
-	c.ffMpegQuickConfirm = c.config.Bool("ffmpeg-quick-confirm")
-	c.ffMpegHwaccel = c.config.String("ffmpeg-hwaccel")
-	c.ffMpegHwaccelDevice = c.config.String("ffmpeg-hwaccel-device")
-	c.ffMpegHwaccelOutputFormat = c.config.String("ffmpeg-hwaccel-output-format")
-	c.ffProbe = c.config.Bool("ffprobe")
+	c.warnFFProbeDisabledOptions()
+	c.normalizeHwaccel()
+	registerMatchers()
 
-	// warn if ffprobe is disabled and defined flags need it
-	if !c.ffProbe {
-		if len(c.removeVideo) > 0 {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeDisabled",
-				TemplateData: map[string]interface{}{
-					"Option": "removevideo",
-				},
-			})
-			c.Logger.Warn(message)
+	c.Stats.Start()
+	if c.Logger != nil {
+		c.Logger.Debug(roots)
+	}
+
+	// Phase 1: Inventory
+	if c.Progress != nil {
+		c.Progress.SetState(progress.StateInventorying)
+	}
+	inv, err := c.inventoryRoots(ctx, runID, roots)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		runErr = err
+	}
+
+	invDoneAt := time.Now().UTC()
+	if c.Progress != nil {
+		c.Progress.FinishInventory(inv.TotalFiles, inv.TotalBytes, inv.KnownFiles, inv.NewFiles, inv.NewBytes, inv.RootStats)
+	}
+	if c.Bus != nil {
+		c.Bus.Publish("inventory.done", 0, map[string]any{
+			"runId": runID,
+			"files": inv.TotalFiles,
+			"bytes": inv.TotalBytes,
+			"known": inv.KnownFiles,
+			"new":   inv.NewFiles,
+		})
+	}
+	c.flushRunToStore(runID, trigger, store.RunStatusRunning, roots, startedAt, &invDoneAt, nil, inv, "")
+
+	// Phase 2: Scan
+	status := store.RunStatusCompleted
+	if ctx.Err() != nil {
+		status = store.RunStatusCancelled
+	} else if runErr != nil {
+		status = store.RunStatusFailed
+	} else {
+		existingPaths := make(map[string]struct{}, len(inv.Items))
+		for _, item := range inv.Items {
+			existingPaths[item.Path] = struct{}{}
 		}
-		if len(c.removeAudio) > 0 {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeDisabled",
-				TemplateData: map[string]interface{}{
-					"Option": "removeaudio",
-				},
-			})
-			c.Logger.Warn(message)
-		}
-		if len(c.removeLang) > 0 {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeDisabled",
-				TemplateData: map[string]interface{}{
-					"Option": "removelang",
-				},
-			})
-			c.Logger.Warn(message)
-		}
-		if len(c.removeSubtitle) > 0 {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeDisabled",
-				TemplateData: map[string]interface{}{
-					"Option": "removesubtitle",
-				},
-			})
-			c.Logger.Warn(message)
-		}
-		if c.requireAudio {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeDisabled",
-				TemplateData: map[string]interface{}{
-					"Option": "requireaudio",
-				},
-			})
-			c.Logger.Warn(message)
+
+		c.scanInventory(ctx, runID, trigger, roots, startedAt, &invDoneAt, inv)
+
+		if ctx.Err() != nil {
+			status = store.RunStatusCancelled
+		} else if !scoped && c.Store != nil {
+			// Auto-resolve findings for files removed since last scan and prune stale file rows.
+			if resolved, err := c.Store.ResolveMissingFindings(roots, existingPaths); err == nil {
+				for _, rf := range resolved {
+					c.emitDurableEvent("finding.resolved", runID, map[string]any{
+						"id":     rf.ID,
+						"path":   rf.Path,
+						"reason": rf.ResolvedReason,
+					})
+				}
+			}
+			_, _ = c.Store.PruneStaleFiles(roots, runID)
 		}
 	}
 
-	// set hwaccel to "none" if unset
+	if c.Progress != nil {
+		c.Progress.MarkFinishing()
+	}
+
+	finishedAt := time.Now().UTC()
+	errText := ""
+	if runErr != nil {
+		errText = runErr.Error()
+	}
+	c.flushRunToStore(runID, trigger, status, roots, startedAt, &invDoneAt, &finishedAt, inv, errText)
+
+	if c.Store != nil && c.FullConfig != nil {
+		keep := c.FullConfig.Int("webserver.history.keep")
+		if keep <= 0 {
+			keep = 200
+		}
+		_ = c.Store.PruneRuns(keep)
+	}
+
+	title := c.localize("NotificationsRunFinishTitle", nil, "Checkrr Finished")
+	desc := c.localize("NotificationsRunFinishDesc", nil, "A checkrr run has ended")
+	if status == store.RunStatusCancelled {
+		desc = "A checkrr scan was cancelled"
+	}
+	c.notifications.Notify(title, desc, "endrun", "")
+
+	c.Stats.SyncFromCounters(c.snapshotCounters())
+	c.Stats.Stop()
+	c.Stats.Render()
+
+	c.notifications.Wait()
+	c.Stats.Wait()
+
+	evtType := "run.finished"
+	if status == store.RunStatusCancelled {
+		evtType = "run.cancelled"
+	}
+	c.emitDurableEvent(evtType, runID, map[string]any{
+		"runId":      runID,
+		"trigger":    trigger,
+		"status":     status,
+		"durationMs": finishedAt.Sub(startedAt).Milliseconds(),
+		"counters":   c.snapshotCounters(),
+		"inventory": store.RunInventory{
+			Files: inv.TotalFiles,
+			Bytes: inv.TotalBytes,
+			Known: inv.KnownFiles,
+			New:   inv.NewFiles,
+		},
+	})
+}
+
+// RecheckFile checks a single file on demand without mutating scan counters or files on disk.
+func (c *Checkrr) RecheckFile(ctx context.Context, path string) (*RecheckResult, error) {
+	c.runMu.Lock()
+	if c.Running {
+		c.runMu.Unlock()
+		return nil, ErrScanRunning
+	}
+	c.Running = true
+	c.runMu.Unlock()
+	defer func() {
+		c.runMu.Lock()
+		c.Running = false
+		c.runMu.Unlock()
+	}()
+
+	start := time.Now()
+	if c.config != nil {
+		c.FromConfig(c.config)
+	}
+	c.normalizeHwaccel()
+	registerMatchers()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			resolved := false
+			var finding *store.Finding
+			if c.Store != nil {
+				resolved, finding, _ = c.Store.ResolveFindingByPath(path, "removed")
+				if resolved && finding != nil {
+					c.emitDurableEvent("finding.resolved", "", map[string]any{
+						"id":     finding.ID,
+						"path":   finding.Path,
+						"reason": "removed",
+					})
+				}
+			}
+			return &RecheckResult{
+				Path:     path,
+				Outcome:  "removed",
+				Resolved: resolved,
+				Finding:  finding,
+				Duration: time.Since(start).Milliseconds(),
+				ReadOnly: c.IsReadOnly(),
+			}, nil
+		}
+		return nil, err
+	}
+
+	root := matchRoot(path, c.ConfiguredPaths())
+	item := InventoryItem{
+		Path: path,
+		Root: root,
+		Size: info.Size(),
+	}
+
+	res := c.checkFileCore(ctx, "recheck", item, false, nil)
+	resolved := false
+	var finding *store.Finding
+	if res.Outcome == "ok" {
+		if c.Store != nil {
+			_ = c.Store.UpsertFile(store.FileRecord{
+				Path:          path,
+				Root:          root,
+				Hash:          res.Hash,
+				SizeBytes:     item.Size,
+				MediaType:     res.Meta.MediaType,
+				Container:     res.Meta.Container,
+				VideoCodec:    res.Meta.VideoCodec,
+				AudioCodec:    res.Meta.AudioCodec,
+				Width:         res.Meta.Width,
+				Height:        res.Meta.Height,
+				DurationSec:   res.Meta.DurationSec,
+				LastCheckedAt: time.Now().UTC(),
+				LastRunID:     "recheck",
+			})
+			resolved, finding, _ = c.Store.ResolveFindingByPath(path, "fixed")
+			if resolved && finding != nil {
+				c.emitDurableEvent("finding.resolved", "", map[string]any{
+					"id":     finding.ID,
+					"path":   finding.Path,
+					"reason": "fixed",
+				})
+			}
+		}
+	} else if res.Category != "" && c.Store != nil {
+		id := store.FindingID(path)
+		finding, _ = c.Store.GetFinding(id)
+	}
+
+	return &RecheckResult{
+		Path:     path,
+		Outcome:  res.Outcome,
+		Resolved: resolved,
+		Finding:  finding,
+		Duration: time.Since(start).Milliseconds(),
+		ReadOnly: c.IsReadOnly(),
+	}, nil
+}
+
+func (c *Checkrr) warnFFProbeDisabledOptions() {
+	if c.ffProbe || c.Logger == nil {
+		return
+	}
+	if len(c.removeVideo) > 0 {
+		c.Logger.Warn(c.localize("CheckFFProbeDisabled", map[string]any{"Option": "removevideo"}, "removevideo is set, but ffprobe is disabled"))
+	}
+	if len(c.removeAudio) > 0 {
+		c.Logger.Warn(c.localize("CheckFFProbeDisabled", map[string]any{"Option": "removeaudio"}, "removeaudio is set, but ffprobe is disabled"))
+	}
+	if len(c.removeLang) > 0 {
+		c.Logger.Warn(c.localize("CheckFFProbeDisabled", map[string]any{"Option": "removelang"}, "removelang is set, but ffprobe is disabled"))
+	}
+	if len(c.removeSubtitle) > 0 {
+		c.Logger.Warn(c.localize("CheckFFProbeDisabled", map[string]any{"Option": "removesubtitle"}, "removesubtitle is set, but ffprobe is disabled"))
+	}
+	if c.requireAudio {
+		c.Logger.Warn(c.localize("CheckFFProbeDisabled", map[string]any{"Option": "requireaudio"}, "requireaudio is set, but ffprobe is disabled"))
+	}
+}
+
+func (c *Checkrr) normalizeHwaccel() {
 	if c.ffMpegHwaccel == "" {
 		c.ffMpegHwaccel = "none"
 	}
-
-	// exit with a hard error if hwaccel is unknown or not accepted
 	if !slices.Contains(acceptedFFmpegHwaccel, c.ffMpegHwaccel) {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckHwaccelInvalid",
-			TemplateData: map[string]interface{}{
-				"Value":     c.ffMpegHwaccel,
-				"Supported": strings.Join(acceptedFFmpegHwaccel, ", "),
-			},
-		})
-		c.Logger.Fatal(message)
+		msg := c.localize("CheckHwaccelInvalid", map[string]any{
+			"Value":     c.ffMpegHwaccel,
+			"Supported": strings.Join(acceptedFFmpegHwaccel, ", "),
+		}, fmt.Sprintf("invalid ffmpeg-hwaccel: %s", c.ffMpegHwaccel))
+		if c.Logger != nil {
+			c.Logger.Warn(msg)
+		}
+		c.ffMpegHwaccel = "none"
 	}
 
-	// warn user if hwaccel is disabled but other hwaccel options are set
 	if c.ffMpegHwaccel == "none" {
-		if c.ffMpegHwaccelDevice != "" {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckHwaccelOptionUnused",
-				TemplateData: map[string]interface{}{
-					"Option": "ffmpeg-hwaccel-device",
-				},
-			})
-			c.Logger.Warn(message)
+		if c.ffMpegHwaccelDevice != "" && c.Logger != nil {
+			c.Logger.Warn(c.localize("CheckHwaccelOptionUnused", map[string]any{"Option": "ffmpeg-hwaccel-device"}, "ffmpeg-hwaccel-device unused when hwaccel=none"))
 		}
-		if c.ffMpegHwaccelOutputFormat != "" {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckHwaccelOptionUnused",
-				TemplateData: map[string]interface{}{
-					"Option": "ffmpeg-hwaccel-output-format",
-				},
-			})
-			c.Logger.Warn(message)
+		if c.ffMpegHwaccelOutputFormat != "" && c.Logger != nil {
+			c.Logger.Warn(c.localize("CheckHwaccelOptionUnused", map[string]any{"Option": "ffmpeg-hwaccel-output-format"}, "ffmpeg-hwaccel-output-format unused when hwaccel=none"))
 		}
 	} else {
-		// set hwaccelOutputFormat to a sane default value if hwaccel is enabled
 		if c.ffMpegHwaccelOutputFormat == "" {
 			c.ffMpegHwaccelOutputFormat = c.ffMpegHwaccel
 		}
-
-		// validate that ffmpeg hwaccel device exists and we have permissions to open it
-		// moved to it's own function to avoid having many nested if statements
 		if c.ffMpegHwaccelDevice != "" {
 			c.validateFFmpegDevice()
 		}
 	}
-
-	registerMatchers()
-
-	c.Stats.Start()
-
-	c.Logger.Debug(c.config.Strings("checkpath"))
-
-	for _, path := range c.config.Strings("checkpath") {
-		c.Logger.WithFields(log.Fields{"startup": true}).Debugf("Path: %v", path)
-
-		err := filepath.WalkDir(path, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				// a folder checkrr can't read. report it and skip it, returning the error
-				// would stop the walk and leave the rest of the library unchecked
-				if errors.Is(err, fs.ErrPermission) && d != nil {
-					c.reportPermissionProblem(path, err)
-					if d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-					MessageID: "CheckWalkDirError",
-					TemplateData: map[string]interface{}{
-						"Path": path,
-					},
-				})
-				c.Logger.Warn(message)
-				return err // we need to return here. we will fail all checks otherwise.
-			}
-			if !d.IsDir() {
-				var ignore = false
-
-				ext := filepath.Ext(path)
-				for _, v := range c.ignoreExts {
-					if strings.EqualFold(v, ext) {
-						ignore = true
-					}
-				}
-
-				if c.ignoreHidden {
-					i, _ := hidden.IsHidden(path)
-					if !ignore {
-						ignore = i
-					}
-				}
-
-				for _, v := range c.ignorePaths {
-					if strings.Contains(path, v) {
-						if !ignore {
-							ignore = true
-						}
-					}
-				}
-
-				if !ignore {
-					c.Stats.FilesChecked++
-					c.Stats.Write("FilesChecked", c.Stats.FilesChecked)
-					var hash = []byte(nil)
-
-					err := c.DB.View(func(tx *bolt.Tx) error {
-						b := tx.Bucket([]byte("Checkrr"))
-						v := b.Get([]byte(path))
-						if v != nil {
-							hash = v
-						}
-						return nil
-					})
-					if err != nil {
-						message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-							MessageID: "DBAccessFail",
-							TemplateData: map[string]interface{}{
-								"Error": err.Error(),
-							},
-						})
-						c.Logger.Fatal(message)
-					}
-
-					if hash == nil {
-						message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-							MessageID: "CheckDebugHashNotFound",
-							TemplateData: map[string]interface{}{
-								"Path": path,
-							},
-						})
-						c.Logger.WithFields(log.Fields{"DB Hash": "Not Found"}).Debug(message)
-						c.checkFile(path)
-					} else {
-						message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-							MessageID: "CheckDebugDBHash",
-							TemplateData: map[string]interface{}{
-								"Hash": hash,
-							},
-						})
-						c.Logger.WithFields(log.Fields{"DB Hash": "Found"}).Debug(message)
-
-						filehash := imohash.New()
-						sum, _ := filehash.SumFile(path)
-
-						message = c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-							MessageID: "CheckDebugFileHash",
-							TemplateData: map[string]interface{}{
-								"Hash": hex.EncodeToString(sum[:]),
-							},
-						})
-						c.Logger.WithFields(log.Fields{"DB Hash": "Found", "File Hash": "Computed"}).Debug(message)
-
-						if hex.EncodeToString(sum[:]) != hex.EncodeToString(hash[:]) {
-							c.Logger.WithFields(log.Fields{"Hash Match": false}).Infof("\"%v\"", path)
-							c.Stats.HashMismatches++
-							c.Stats.Write("HashMismatches", c.Stats.HashMismatches)
-							c.checkFile(path)
-						} else {
-							c.Logger.WithFields(log.Fields{"Hash Match": true}).Infof("\"%v\"", path)
-							c.Stats.HashMatches++
-							c.Stats.Write("HashMatches", c.Stats.HashMatches)
-						}
-					}
-				} else {
-					c.Logger.WithFields(log.Fields{"Ignored": true}).Debugf("\"%s\"", path)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckGenericError",
-				TemplateData: map[string]interface{}{
-					"Error": err.Error(),
-				},
-			})
-			c.Logger.WithFields(log.Fields{"path": path}).Error(message)
-		}
-	}
-
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsRunFinishTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsRunFinishDesc",
-	})
-	c.notifications.Notify(title, desc, "endrun", "")
-	c.Stats.Stop()
-	c.Stats.Render()
-
-	// Splunk sends in the background, let it finish before we exit
-	c.notifications.Wait()
-	c.Stats.Wait()
-
-	if c.config.String("csvfile") != "" {
-		c.csv.Close()
-	}
-	c.Running = false
-	ch := *c.Chan
-	ch <- []string{"time"}
-}
-
-func (c *Checkrr) FromConfig(conf *koanf.Koanf) {
-	c.config = conf
 }
 
 func (c *Checkrr) connectServices() {
-	if c.FullConfig.Get("arr") != nil {
-		arrConfig := c.FullConfig.Cut("arr")
-		arrKeys := c.FullConfig.Cut("arr").Keys()
-		for _, key := range arrKeys {
-			if strings.Contains(key, "service") {
-				k := strings.Split(key, ".")[0]
-				config := arrConfig.Cut(k)
+	if c.FullConfig == nil || c.FullConfig.Get("arr") == nil {
+		return
+	}
+	arrConfig := c.FullConfig.Cut("arr")
+	arrKeys := arrConfig.Keys()
+	seen := map[string]bool{}
+	for _, key := range arrKeys {
+		if !strings.Contains(key, "service") {
+			continue
+		}
+		k := strings.Split(key, ".")[0]
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		config := arrConfig.Cut(k)
 
-				if config.String("service") == "sonarr" {
-					sonarr := connections.Sonarr{Log: c.Logger, Localizer: c.Localizer}
-					sonarr.FromConfig(config)
-					sonarrConnected, sonarrMessage := sonarr.Connect()
-					message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-						MessageID: "ArrConnectField",
-						TemplateData: map[string]interface{}{
-							"Arr":     k,
-							"Service": "Sonarr",
-						},
-					})
-					c.Logger.WithFields(log.Fields{"Startup": true, message: sonarrConnected}).Info(sonarrMessage)
-					if sonarrConnected {
-						c.sonarr = append(c.sonarr, sonarr)
-					}
-				}
-
-				if config.String("service") == "radarr" {
-					radarr := connections.Radarr{Log: c.Logger, Localizer: c.Localizer}
-					radarr.FromConfig(config)
-					radarrConnected, radarrMessage := radarr.Connect()
-					message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-						MessageID: "ArrConnectField",
-						TemplateData: map[string]interface{}{
-							"Arr":     k,
-							"Service": "Radarr",
-						},
-					})
-					c.Logger.WithFields(log.Fields{"Startup": true, message: radarrConnected}).Info(radarrMessage)
-					if radarrConnected {
-						c.radarr = append(c.radarr, radarr)
-					}
-				}
-
-				if config.String("service") == "lidarr" {
-					lidarr := connections.Lidarr{Log: c.Logger, Localizer: c.Localizer}
-					lidarr.FromConfig(config)
-					lidarrConnected, lidarrMessage := lidarr.Connect()
-					message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-						MessageID: "ArrConnectField",
-						TemplateData: map[string]interface{}{
-							"Arr":     k,
-							"Service": "Lidarr",
-						},
-					})
-					c.Logger.WithFields(log.Fields{"Startup": true, message: lidarrConnected}).Info(lidarrMessage)
-					if lidarrConnected {
-						c.lidarr = append(c.lidarr, lidarr)
-					}
-				}
+		switch config.String("service") {
+		case "sonarr":
+			s := connections.Sonarr{Log: c.Logger, Localizer: c.Localizer}
+			s.FromConfig(config)
+			connected, msg := s.Connect()
+			field := c.localize("ArrConnectField", map[string]any{"Arr": k, "Service": "Sonarr"}, "Sonarr '"+k+"' Connected")
+			c.Logger.WithFields(log.Fields{"Startup": true, field: connected}).Info(msg)
+			if connected {
+				c.sonarr = append(c.sonarr, s)
+			}
+		case "radarr":
+			r := connections.Radarr{Log: c.Logger, Localizer: c.Localizer}
+			r.FromConfig(config)
+			connected, msg := r.Connect()
+			field := c.localize("ArrConnectField", map[string]any{"Arr": k, "Service": "Radarr"}, "Radarr '"+k+"' Connected")
+			c.Logger.WithFields(log.Fields{"Startup": true, field: connected}).Info(msg)
+			if connected {
+				c.radarr = append(c.radarr, r)
+			}
+		case "lidarr":
+			l := connections.Lidarr{Log: c.Logger, Localizer: c.Localizer}
+			l.FromConfig(config)
+			connected, msg := l.Connect()
+			field := c.localize("ArrConnectField", map[string]any{"Arr": k, "Service": "Lidarr"}, "Lidarr '"+k+"' Connected")
+			c.Logger.WithFields(log.Fields{"Startup": true, field: connected}).Info(msg)
+			if connected {
+				c.lidarr = append(c.lidarr, l)
 			}
 		}
 	}
 }
 
 func (c *Checkrr) connectNotifications() {
-	if c.FullConfig.Cut("notifications") != nil {
+	if c.FullConfig != nil && c.FullConfig.Cut("notifications") != nil && len(c.FullConfig.Cut("notifications").Keys()) > 0 {
 		c.notifications = notifications.Notifications{Log: c.Logger, Localizer: c.Localizer}
 		c.notifications.FromConfig(c.FullConfig.Cut("notifications"))
 		c.notifications.Connect()
-	} else {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "NotificationsNone",
-		})
-		c.Logger.WithFields(log.Fields{"Startup": true, "Notifications Connected": false}).Warn(message)
+	} else if c.Logger != nil {
+		msg := c.localize("NotificationsNone", nil, "No config options for notifications found.")
+		c.Logger.WithFields(log.Fields{"Startup": true, "Notifications Connected": false}).Warn(msg)
 	}
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsRunStartedTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsRunStartedDesc",
-	})
+	title := c.localize("NotificationsRunStartedTitle", nil, "Checkrr Starting")
+	desc := c.localize("NotificationsRunStartedDesc", nil, "A checkrr run has begun")
 	c.notifications.Notify(title, desc, "startrun", "")
 }
 
-func (c *Checkrr) checkFile(path string) {
-	ctx := context.Background()
-
-	// This seems like an insane number, but it's only 33KB and will allow detection of all file types via the filetype library
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrPermission) {
-			c.reportPermissionProblem(path, err)
-			return
-		}
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckErrorReading",
-			TemplateData: map[string]interface{}{
-				"Path":  path,
-				"Error": err.Error(),
-			},
-		})
-		c.Logger.WithFields(log.Fields{"fileopen": true}).Warn(message)
-		return
-	}
-
-	buf := make([]byte, 33000)
-	n, err := io.ReadFull(f, buf)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		// file is smaller than buf; that's fine
-		err = nil
-	}
-	// only look at bytes actually read, not zero padding past the end of small files
-	buf = buf[:n]
-	closeErr := f.Close()
-	if err != nil {
-		if errors.Is(err, fs.ErrPermission) {
-			c.reportPermissionProblem(path, err)
-			return
-		}
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckErrorReading",
-			TemplateData: map[string]interface{}{
-				"Path":  path,
-				"Error": err.Error(),
-			},
-		})
-		c.Logger.WithFields(log.Fields{"fileopen": true}).Warn(message)
-		return
-	}
-	if closeErr != nil {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckErrorClosing",
-			TemplateData: map[string]interface{}{
-				"Path":  path,
-				"Error": closeErr.Error(),
-			},
-		})
-		c.Logger.WithFields(log.Fields{"fileopen": true}).Warn(message)
-		return
-	}
-	var detectedFileType string
-	var formatLong string
-
-	mediaType := ""
-	if filetype.IsAudio(buf) {
-		mediaType = "Audio"
-	} else if filetype.IsVideo(buf) {
-		mediaType = "Video"
-	}
-	isOther := mediaType == "" && (filetype.IsImage(buf) || filetype.IsDocument(buf) || http.DetectContentType(buf) == "text/plain; charset=utf-8")
-
-	// Signature detection can miss valid media (see #107). Before treating a file as
-	// unknown (which deletes it), ask ffprobe whether it actually holds audio or video.
-	if mediaType == "" && !isOther && c.ffProbe {
-		var timedOut bool
-		mediaType, timedOut = probeMediaType(ctx, path)
-		if timedOut {
-			c.ffprobeTimedOut(path)
-			return
-		}
-		if mediaType != "" {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckFFProbeFallback",
-				TemplateData: map[string]interface{}{
-					"Path": path,
-					"Type": mediaType,
-				},
-			})
-			c.Logger.WithFields(log.Fields{"FFProbe": true, "Type": mediaType}).Info(message)
-		}
-	}
-
-	// isOther is never stale here. ffprobe only runs when isOther is false, so if ffprobe
-	// found media isOther is still false (and mediaType gets checked first anyway)
-	if mediaType != "" {
-		if mediaType == "Audio" {
-			c.Stats.AudioFiles++
-			c.Stats.Write("AudioFiles", c.Stats.AudioFiles)
-			detectedFileType = "Audio"
-		} else {
-			c.Stats.VideoFiles++
-			c.Stats.Write("VideoFiles", c.Stats.VideoFiles)
-			detectedFileType = "Video"
-		}
-		// FFProbe checks
-		if c.ffProbe {
-			probeCtx, probeCancel := context.WithTimeout(ctx, ffprobeTimeout)
-			// go-ffprobe runs with -loglevel fatal, which hides why a file failed.
-			// error level gets us ffprobe's actual reason
-			data, err := ffprobe.ProbeURL(probeCtx, path, "-loglevel", "error")
-			timedOut := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
-			probeCancel()
-			if timedOut {
-				// slow storage, not a bad file. skip it and it gets checked again next run
-				c.ffprobeTimedOut(path)
-				return
-			}
-			if err != nil {
-				message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-					MessageID: "CheckErrorReading",
-					TemplateData: map[string]interface{}{
-						"Path":  path,
-						"Error": err.Error(),
-					},
-				})
-				c.Logger.WithFields(log.Fields{"FFProbe": "failed", "Type": detectedFileType}).Warn(message)
-				reason := ffprobeReason(err, path)
-				if strings.Contains(reason, "Permission denied") {
-					// a new copy from an arr would have the same problem, so don't send it
-					c.reportPermissionProblem(path, err)
-				} else {
-					// use ffprobe's reason instead of "data problem" so people can see what went wrong
-					c.deleteFile(path, reason)
-				}
-				data, buf, err = nil, nil, nil
-				return
-			}
-			c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true}).Info(data.Format.Filename)
-
-			c.Logger.Debug(data.Format.FormatName)
-
-			if c.requireAudio {
-				hasAudio := false
-				for _, stream := range data.Streams {
-					if stream.CodecType == "audio" {
-						hasAudio = true
-						break
-					}
-				}
-
-				if !hasAudio {
-					message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-						MessageID: "CheckNoAudioStream",
-						TemplateData: map[string]interface{}{
-							"Path": path,
-						},
-					})
-					c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "NoAudio": true}).Info(message)
-					c.deleteFile(path, "no audio streams")
-					return
-				}
-			}
-
-			if detectedFileType == "Video" {
-				for _, stream := range data.Streams {
-					c.Logger.Debug(stream.CodecName)
-					for _, codec := range c.removeVideo {
-						if stream.CodecName == codec {
-							message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-								MessageID: "CheckFormatDetected",
-								TemplateData: map[string]interface{}{
-									"Codec": stream.CodecName,
-								},
-							})
-							c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName}).Info(message)
-							c.deleteFile(path, "video codec")
-							return
-						}
-					}
-					for _, codec := range c.removeAudio {
-						if stream.CodecName == codec {
-							message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-								MessageID: "CheckFormatDetected",
-								TemplateData: map[string]interface{}{
-									"Codec": stream.CodecName,
-								},
-							})
-							c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName}).Info(message)
-							c.deleteFile(path, "audio codec")
-							return
-						}
-					}
-					for _, language := range c.removeLang {
-						streamlang, err := stream.TagList.GetString("Language")
-						if err == nil {
-							if streamlang == language {
-								message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-									MessageID: "CheckFormatDetected",
-									TemplateData: map[string]interface{}{
-										"Codec": streamlang,
-									},
-								})
-								c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName, "Language": streamlang}).Info(message)
-								c.deleteFile(path, "audio lang")
-								return
-							}
-						} else {
-							message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-								MessageID: "CheckAudioStreamError",
-							})
-							c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName, "Language": "unknown"}).Warn(message)
-							//c.deleteFile(path, audio lang)
-						}
-					}
-					for _, codec := range c.removeSubtitle {
-						// ffprobe's names are lowercase, but people will write WebVTT
-						if stream.CodecType == "subtitle" && strings.EqualFold(stream.CodecName, codec) {
-							message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-								MessageID: "CheckFormatDetected",
-								TemplateData: map[string]interface{}{
-									"Codec": stream.CodecName,
-								},
-							})
-							c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName}).Info(message)
-							c.deleteFile(path, "subtitle codec")
-							return
-						}
-					}
-				}
-			} else {
-				if data.FirstAudioStream() != nil {
-					c.Logger.Debug(data.FirstAudioStream().CodecName)
-					for _, stream := range data.Streams {
-						c.Logger.Debug(stream.CodecName)
-						for _, codec := range c.removeAudio {
-							if stream.CodecName == codec {
-								message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-									MessageID: "CheckFormatDetected",
-									TemplateData: map[string]interface{}{
-										"Codec": stream.CodecName,
-									},
-								})
-								c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": stream.CodecName}).Info(message)
-								c.deleteFile(path, "audio codec")
-								return
-							}
-						}
-					}
-				} else {
-					message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-						MessageID: "CheckAudioStreamMissing",
-						TemplateData: map[string]interface{}{
-							"Path": path,
-						},
-					})
-					c.Logger.WithFields(log.Fields{"Format": data.Format.FormatLongName, "Type": detectedFileType, "FFProbe": true, "Codec": "unknown"}).Info(message)
-					c.deleteFile(path, "no audio in video")
-					return
-				}
-			}
-			formatLong = data.Format.FormatLongName
-			buf, data = nil, nil
-		}
-
-		fullCheck := c.ffMpegFull
-		suspect := false
-
-		// FFMPEG quick checks
-		if c.ffMpegQuick {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckDebugFFmpegQuick",
-				TemplateData: map[string]interface{}{
-					"Seconds": c.ffMpegQuickSeconds,
-				},
-			})
-			c.Logger.WithFields(log.Fields{"FFMPEG-quick": true}).Debug(message)
-			quick, err := c.quickCheck(path)
-			if err != nil {
-				// ffmpeg itself failed (missing, killed, no gpu, etc), which says nothing about the
-				// file. no hash is stored, so it gets checked again next run
-				c.Logger.WithFields(log.Fields{"FFMPEG-quick": true}).Error(err)
-				return
-			}
-			if quick.reason != "" && !quick.suspect {
-				c.deleteFile(path, quick.reason)
-				return
-			}
-			if quick.suspect {
-				if !fullCheck && !c.ffMpegQuickConfirm {
-					c.reportSuspect(path, quick.reason, quick.start)
-					return
-				}
-				message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-					MessageID: "CheckFFmpegConfirm",
-					TemplateData: map[string]interface{}{
-						"Time":  formatTimecode(quick.start),
-						"Path":  path,
-						"Error": quick.reason,
-					},
-				})
-				c.Logger.WithFields(log.Fields{"FFMPEG-quick": true}).Info(message)
-				fullCheck = true
-				suspect = true
-			} else if quick.whole {
-				// We already decoded the whole file. No sense in doing it twice
-				fullCheck = false
-			}
-		}
-
-		// FFMPEG full checks
-		if fullCheck {
-			c.Logger.WithFields(log.Fields{"FFMPEG-Full": true}).Debug("Running FFmpeg, Full")
-			out, decoded, err := c.ffmpegCheck(path, ffmpegWindow{measure: suspect})
-			if err != nil {
-				// ffmpeg itself failed (missing, killed, no gpu, etc), which says nothing about the
-				// file. no hash is stored, so it gets checked again next run
-				c.Logger.WithFields(log.Fields{"FFMPEG-Full": true}).Error(err)
-				return
-			}
-			if out != "" {
-				c.deleteFile(path, out)
-				return
-			}
-			if suspect {
-				// ffmpeg is happy, but make sure there isn't a chunk of the file missing
-				if short := c.decodedShort(path, decoded); short != "" {
-					c.reportSuspect(path, short, decoded)
-					return
-				}
-			}
-		}
-
-		// File hashing
-		fileHash := imohash.New()
-		sum, _ := fileHash.SumFile(path)
-
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckNewFileHash",
-			TemplateData: map[string]interface{}{
-				"Hash": sum,
-			},
-		})
-		c.Logger.WithFields(log.Fields{"Format": formatLong, "Type": detectedFileType, "File Hashed": true}).Debug(message)
-
-		err := c.DB.Update(func(tx *bolt.Tx) error {
-			b := tx.Bucket([]byte("Checkrr"))
-			err := b.Put([]byte(path), sum[:])
-			return err
-		})
-		if err != nil {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "DBFailure",
-				TemplateData: map[string]interface{}{
-					"Error": err.Error(),
-				},
-			})
-			c.Logger.WithFields(log.Fields{"Format": formatLong, "Type": detectedFileType, "DB Update": "Failure"}).Warn(message)
-		}
-
-		return
-	} else if isOther {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckInvalidFile",
-			TemplateData: map[string]interface{}{
-				"Path": path,
-			},
-		})
-		c.Logger.WithFields(log.Fields{"FFProbe": false, "Type": "Other"}).Info(message)
-		buf = nil
-		c.Stats.NonVideo++
-		c.Stats.Write("NonVideo", c.Stats.NonVideo)
-		return
-	}
-
-	content := http.DetectContentType(buf)
-	message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckDebugFileType",
-		TemplateData: map[string]interface{}{
-			"Path":    path,
-			"Content": content,
-		},
-	})
-	c.Logger.WithFields(log.Fields{"FFProbe": false, "Type": "Unknown"}).Debug(message)
-	buf = nil
-
-	message = c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckNotRecognized",
-		TemplateData: map[string]interface{}{
-			"Path": path,
-		},
-	})
-	c.Logger.WithFields(log.Fields{"FFProbe": false, "Type": "Unknown"}).Info(message)
-
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsUnknownFileTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsUnknownFileDesc",
-		TemplateData: map[string]interface{}{
-			"Path": path,
-		},
-	})
-	c.notifications.Notify(title, desc, "unknowndetected", path)
-
-	c.Stats.UnknownFileCount++
-	c.Stats.Write("UnknownFiles", c.Stats.UnknownFileCount)
-	c.deleteFile(path, "not recognized")
-	return
-}
-
-func (c *Checkrr) deleteFile(path string, reason string) {
-	// get these now, the file is gone once an arr has handled it
-	size := fileSize(path)
-	runtime := probeRuntime(path)
-
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsReacquireTitle",
-	})
-	for _, sonarr := range c.sonarr {
-		if sonarr.Process && sonarr.MatchPath(path) {
-			sonarr.RemoveFile(path)
-			desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "NotificationsReacquireDesc",
-				TemplateData: map[string]interface{}{
-					"Path":    path,
-					"Service": "sonarr",
-				},
-			})
-			c.notifications.Notify(title, desc, "reacquire", path)
-			c.Stats.SonarrSubmissions++
-			c.Stats.Write("Sonarr", c.Stats.SonarrSubmissions)
-			c.recordBadFile(path, "sonarr", reason, size, runtime)
-			c.notifyProblem(path, reason, "sonarr")
-			return
-		}
-	}
-	for _, radarr := range c.radarr {
-		if radarr.Process && radarr.MatchPath(path) {
-			radarr.RemoveFile(path)
-			desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "NotificationsReacquireDesc",
-				TemplateData: map[string]interface{}{
-					"Path":    path,
-					"Service": "radarr",
-				},
-			})
-			c.notifications.Notify(title, desc, "reacquire", path)
-			c.Stats.RadarrSubmissions++
-			c.Stats.Write("Radarr", c.Stats.RadarrSubmissions)
-			c.recordBadFile(path, "radarr", reason, size, runtime)
-			c.notifyProblem(path, reason, "radarr")
-			return
-		}
-	}
-	for _, lidarr := range c.lidarr {
-		if lidarr.Process && lidarr.MatchPath(path) {
-			lidarr.RemoveFile(path)
-			desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "NotificationsReacquireDesc",
-				TemplateData: map[string]interface{}{
-					"Path":    path,
-					"Service": "lidarr",
-				},
-			})
-			c.notifications.Notify(title, desc, "reacquire", path)
-			c.Stats.LidarrSubmissions++
-			c.Stats.Write("Lidarr", c.Stats.LidarrSubmissions)
-			c.recordBadFile(path, "lidarr", reason, size, runtime)
-			c.notifyProblem(path, reason, "lidarr")
-			return
-		}
-	}
-	message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckUnknownFile",
-		TemplateData: map[string]interface{}{
-			"Path": path,
-		},
-	})
-	c.Logger.WithFields(log.Fields{"Unknown File": true}).Info(message)
-	c.recordBadFile(path, "unknown", reason, size, runtime)
-	c.notifyProblem(path, reason, "")
-}
-
-// notifyProblem sends a problemdetected notification for a bad file, with the reason and
-// what checkrr did about it (#133). reacquire only fires when an arr picked the file up,
-// so without this a bad file outside the arrs never got a notification
-func (c *Checkrr) notifyProblem(path string, reason string, service string) {
-	messageID := "NotificationsProblemDescNotHandled"
-	if service != "" {
-		messageID = "NotificationsProblemDesc"
-	}
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsProblemTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: messageID,
-		TemplateData: map[string]interface{}{
-			"Path":    path,
-			"Reason":  shortReason(reason),
-			"Service": service,
-		},
-	})
-	c.notifications.Notify(title, desc, "problemdetected", path)
-}
-
-// reportSuspect records a file that might be bad. Seeking can make ffmpeg complain about
-// perfectly good files, so we never want to send these to an arr.
-func (c *Checkrr) reportSuspect(path string, problem string, start float64) {
-	timecode := formatTimecode(start)
-	message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckSuspectFile",
-		TemplateData: map[string]interface{}{
-			"Time":  timecode,
-			"Path":  path,
-			"Error": problem,
-		},
-	})
-	c.Logger.WithFields(log.Fields{"FFMPEG-quick": true}).Warn(message)
-
-	reason := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckSuspectReason",
-		TemplateData: map[string]interface{}{
-			"Time":  timecode,
-			"Error": problem,
-		},
-	})
-	c.recordBadFile(path, "unknown", reason, fileSize(path), probeRuntime(path))
-
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsProblemTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsSuspectDesc",
-		TemplateData: map[string]interface{}{
-			"Time":  timecode,
-			"Path":  path,
-			"Error": shortReason(problem),
-		},
-	})
-	c.notifications.Notify(title, desc, "problemdetected", path)
-}
-
-// ffprobeTimedOut logs a file ffprobe couldn't read in time. it isn't recorded as a bad
-// file or sent to an arr, and no hash is stored, so the next run checks it again
-func (c *Checkrr) ffprobeTimedOut(path string) {
-	message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckFFProbeTimeout",
-		TemplateData: map[string]interface{}{
-			"Path":    path,
-			"Seconds": int(ffprobeTimeout.Seconds()),
-		},
-	})
-	c.Logger.WithFields(log.Fields{"FFProbe": "timeout"}).Warn(message)
-}
-
-// reportPermissionProblem surfaces a file or folder checkrr isn't allowed to read. it's
-// recorded and notified as a problem but not sent to an arr: the file is probably fine,
-// and a new copy would end up with the same owner and permissions anyway
-func (c *Checkrr) reportPermissionProblem(path string, err error) {
-	message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "CheckPermissionDenied",
-		TemplateData: map[string]interface{}{
-			"Path":  path,
-			"Error": err.Error(),
-		},
-	})
-	c.Logger.WithFields(log.Fields{"Permissions": false}).Warn(message)
-	c.recordBadFile(path, "unknown", "permission denied", fileSize(path), 0)
-
-	title := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsProblemTitle",
-	})
-	desc := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-		MessageID: "NotificationsProblemDescPermission",
-		TemplateData: map[string]interface{}{
-			"Path": path,
-		},
-	})
-	c.notifications.Notify(title, desc, "problemdetected", path)
-}
-
-// ffprobeReason pulls ffprobe's own message out of a go-ffprobe error, which looks like
-// "error running ffprobe [<details>\n<path>: Invalid data found when processing input\n] exit status 1".
-// ffprobe puts its summary last, so move that to the front (notifications only show the
-// first line) and keep the details after it. the file path is dropped since we already have it
-func ffprobeReason(err error, path string) string {
-	msg := err.Error()
-	start := strings.Index(msg, "[")
-	end := strings.LastIndex(msg, "]")
-	if start < 0 || end <= start {
-		return "ffprobe: " + strings.TrimSpace(msg)
-	}
-
-	var lines []string
-	for _, line := range strings.Split(msg[start+1:end], "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), path+": "))
-		if line != "" {
-			lines = append(lines, line)
-		}
-	}
-	if len(lines) == 0 {
-		return "ffprobe: " + strings.TrimSpace(msg)
-	}
-
-	summary := lines[len(lines)-1]
-	details := lines[:len(lines)-1]
-	if len(details) == 0 {
-		return "ffprobe: " + summary
-	}
-	return "ffprobe: " + summary + "\n" + strings.Join(details, "\n")
-}
-
-// shortReason trims a bad file reason down for notifications. ffmpeg reasons are its
-// whole stderr output, which can be thousands of lines and blow past message limits
-// (pushover is 1024 chars), so keep the first line and cap it
-func shortReason(reason string) string {
-	const maxLen = 200
-	lines := strings.Split(strings.TrimSpace(reason), "\n")
-	short := strings.TrimSpace(lines[0])
-	truncated := len(lines) > 1
-	if r := []rune(short); len(r) > maxLen {
-		short = string(r[:maxLen])
-		truncated = true
-	}
-	if truncated {
-		short += " …"
-	}
-	return short
-}
-
-// fileSize returns the size of a file in bytes, or 0 if it can't be read or isn't a file
-func fileSize(path string) int64 {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return 0
-	}
-	return info.Size()
-}
-
-// probeRuntime returns how long ffprobe thinks a file is in seconds, or 0 if it can't tell.
-// it's only an estimate for a bad file: usually what the header says it should be, not how
-// much of it plays. this runs even with ffprobe checks off, since it's only for reporting
-func probeRuntime(path string) int64 {
-	ctx, cancel := context.WithTimeout(context.Background(), ffprobeTimeout)
-	defer cancel()
-	data, err := ffprobe.ProbeURL(ctx, path)
-	if err != nil || data.Format == nil || data.Format.DurationSeconds <= 0 {
-		return 0
-	}
-	// anything under a second still counts as 1, since 0 means unknown
-	return int64(math.Max(1, math.Round(data.Format.DurationSeconds)))
-}
-
-func (c *Checkrr) recordBadFile(path string, fileType string, reason string, size int64, runtime int64) {
-
-	bad := BadFile{}
-	if fileType != "unknown" {
-		bad.Reacquire = true
-	} else {
-		bad.Reacquire = false
-	}
-
-	bad.Service = fileType
-	bad.FileExt = filepath.Ext(path)
-	bad.Date = time.Now().UTC().Unix() // put this in UTC for the webui to render in local later
-	bad.Reason = reason
-	bad.Size = size
-	bad.Runtime = runtime
-
-	err := c.DB.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("Checkrr-files"))
-		j, e := json.Marshal(bad)
-		if e == nil {
-			err := b.Put([]byte(path), j)
-			return err
-		}
-		return nil
-	})
-
-	if err != nil {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "DBFailure",
-			TemplateData: map[string]interface{}{
-				"Error": err.Error(),
-			},
-		})
-		c.Logger.WithFields(log.Fields{"DB Update": "Failure"}).Warn(message)
-	}
-	if len(c.config.String("csvfile")) > 0 {
-		log.Debug("writing bad file to csv")
-		c.csv.Write(path, fileType, size, runtime, reason)
-	}
-}
-
 func (c *Checkrr) validateFFmpegDevice() {
-	// only vaapi/qsv (on linux) take a device path. cuda, vulkan and opencl take an index
-	// or name (0, 0.0, etc) so there's nothing to stat. hand those straight to ffmpeg
 	if !filepath.IsAbs(c.ffMpegHwaccelDevice) {
 		return
 	}
-
 	info, err := os.Stat(c.ffMpegHwaccelDevice)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckHwaccelDeviceMissing",
-				TemplateData: map[string]interface{}{
-					"Device": c.ffMpegHwaccelDevice,
-				},
-			})
-			c.Logger.WithFields(log.Fields{
-				"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice,
-			}).Warn(message)
+			c.Logger.WithFields(log.Fields{"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice}).Warn(
+				c.localize("CheckHwaccelDeviceMissing", map[string]any{"Device": c.ffMpegHwaccelDevice}, "missing hwaccel device"),
+			)
 		} else {
-			message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-				MessageID: "CheckHwaccelDeviceStat",
-				TemplateData: map[string]interface{}{
-					"Device": c.ffMpegHwaccelDevice,
-					"Error":  err.Error(),
-				},
-			})
-			c.Logger.WithFields(log.Fields{
-				"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice,
-			}).Warn(message)
+			c.Logger.WithFields(log.Fields{"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice}).Warn(
+				c.localize("CheckHwaccelDeviceStat", map[string]any{"Device": c.ffMpegHwaccelDevice, "Error": err.Error()}, "cannot stat hwaccel device"),
+			)
 		}
-		c.ffMpegHwaccel = "none" // fallback to none and continue with software decoding
-		return
-	}
-
-	if info.Mode()&os.ModeCharDevice == 0 {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckHwaccelDeviceInvalid",
-			TemplateData: map[string]interface{}{
-				"Device": c.ffMpegHwaccelDevice,
-			},
-		})
-		c.Logger.WithFields(log.Fields{
-			"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice,
-		}).Warn(message)
 		c.ffMpegHwaccel = "none"
 		return
 	}
-
+	if info.Mode()&os.ModeCharDevice == 0 {
+		c.Logger.WithFields(log.Fields{"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice}).Warn(
+			c.localize("CheckHwaccelDeviceInvalid", map[string]any{"Device": c.ffMpegHwaccelDevice}, "hwaccel device is not a char device"),
+		)
+		c.ffMpegHwaccel = "none"
+		return
+	}
 	f, err := os.OpenFile(c.ffMpegHwaccelDevice, os.O_RDWR, 0)
 	if err != nil {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckHwaccelDeviceOpen",
-			TemplateData: map[string]interface{}{
-				"Device": c.ffMpegHwaccelDevice,
-				"Error":  err.Error(),
-			},
-		})
-		c.Logger.WithFields(log.Fields{
-			"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice,
-		}).Warn(message)
+		c.Logger.WithFields(log.Fields{"ffmpeg-hwaccel-device": c.ffMpegHwaccelDevice}).Warn(
+			c.localize("CheckHwaccelDeviceOpen", map[string]any{"Device": c.ffMpegHwaccelDevice, "Error": err.Error()}, "cannot open hwaccel device"),
+		)
 		c.ffMpegHwaccel = "none"
 		return
 	}
-	f.Close()
+	_ = f.Close()
 }
 
-// ffmpegCheck decodes a file with ffmpeg and returns what is wrong with it, or "" if nothing
-// is. err means ffmpeg couldn't do the check at all, so the file should not be called bad.
-// it also returns how many seconds got decoded if the window asks for it.
-func (c *Checkrr) ffmpegCheck(path string, window ffmpegWindow) (string, float64, error) {
-	reason, decoded, err := c.ffmpegDecode(path, window, c.ffMpegHwaccel)
-	if err != nil || reason == "" || c.ffMpegHwaccel == "none" {
-		return reason, decoded, err
+func (c *Checkrr) localize(id string, data map[string]any, fallback string) string {
+	if c.Localizer == nil {
+		return fallback
 	}
-
-	// gpu and driver problems look just like a corrupt file, and a bad file gets deleted.
-	// make sure software decoding agrees first
-	softReason, decoded, err := c.ffmpegDecode(path, window, "none")
-	if err == nil && softReason == "" {
-		message := c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckFFmpegHwaccelMismatch",
-			TemplateData: map[string]interface{}{
-				"Path":  path,
-				"Error": reason,
-			},
-		})
-		c.Logger.WithFields(log.Fields{"ffmpeg-hwaccel": c.ffMpegHwaccel}).Warn(message)
+	msg, err := c.Localizer.Localize(&i18n.LocalizeConfig{
+		MessageID:    id,
+		TemplateData: data,
+	})
+	if err != nil || msg == "" {
+		return fallback
 	}
-	return softReason, decoded, err
+	return msg
 }
 
-func (c *Checkrr) ffmpegDecode(path string, window ffmpegWindow, hwaccel string) (string, float64, error) {
-	ctx := context.Background()
-	if window.seconds > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(window.seconds+10)*time.Second)
-		defer cancel()
+func (c *Checkrr) snapshotCounters() store.RunCounters {
+	if c.Progress == nil {
+		return store.RunCounters{}
 	}
-
-	args := c.buildFFmpegArgs(path, window, hwaccel)
-	c.Logger.WithFields(log.Fields{"args": args}).Debug("ffmpeg arguments")
-
-	var progress bytes.Buffer
-	reason, err := runFFmpeg(ctx, args, &progress)
-	decoded := decodedSeconds(progress.String())
-	// If you seek past the end of a file that got cut off, ffmpeg decodes nothing and doesn't
-	// consider that an error. We do, unless we ran out of time. That's just slow storage.
-	if err == nil && reason == "" && window.start > 0 && decoded == 0 && ctx.Err() == nil {
-		reason = c.Localizer.MustLocalize(&i18n.LocalizeConfig{
-			MessageID: "CheckFFmpegNothingDecoded",
-		})
-	}
-	return reason, decoded, err
+	return c.Progress.Snapshot().Counters
 }
 
-func (c *Checkrr) buildFFmpegArgs(path string, window ffmpegWindow, hwaccel string) []string {
-	args := []string{"-v", "error"}
-	if window.measure {
-		args = append(args, "-progress", "pipe:1", "-nostats")
+func copyStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
 	}
-
-	if hwaccel != "none" {
-		args = append(args,
-			"-hwaccel", hwaccel,
-			"-hwaccel_output_format", c.ffMpegHwaccelOutputFormat,
-		)
-
-		if c.ffMpegHwaccelDevice != "" {
-			args = append(args, "-hwaccel_device", c.ffMpegHwaccelDevice)
-		}
-	}
-
-	if window.start > 0 {
-		args = append(args, "-ss", strconv.FormatFloat(window.start, 'f', 3, 64))
-	}
-	if window.seconds > 0 {
-		args = append(args, "-t", strconv.FormatInt(window.seconds, 10))
-	}
-
-	return append(args, "-i", path, "-f", "null", "-")
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
-const (
-	// ffmpegExitErrorRate is ffmpeg giving up because most of the file failed to decode
-	ffmpegExitErrorRate = 69
-	// ffmpegExitInvalidData is AVERROR_INVALIDDATA, ffmpeg can't make sense of the file
-	ffmpegExitInvalidData = 183
-)
-
-// runFFmpeg returns the first line ffmpeg printed. with -v error that means the file is
-// corrupt, and no output means it's fine. err is only set when ffmpeg failed for a reason
-// that isn't the file's fault.
-func runFFmpeg(ctx context.Context, args []string, stdout io.Writer) (string, error) {
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	cmd.Stdout = stdout
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
-	output := dropNullMuxerErrors(stderr.String())
-	firstLine, _, _ := strings.Cut(output, "\n")
-	firstLine = strings.TrimSpace(firstLine)
-
-	// running out of time is expected for quick checks, go with whatever ffmpeg found so far
-	if runErr == nil || ctx.Err() != nil {
-		return firstLine, nil
-	}
-
-	if isCorruptExit(runErr, output) {
-		if firstLine == "" {
-			firstLine = "ffmpeg: " + runErr.Error()
-		}
-		return firstLine, nil
-	}
-
-	if firstLine != "" {
-		return "", fmt.Errorf("ffmpeg: %w: %s", runErr, firstLine)
-	}
-	return "", fmt.Errorf("ffmpeg: %w", runErr)
-}
-
-// dropNullMuxerErrors removes anything the null muxer complained about. We throw the output
-// away, so it doesn't matter if a couple frames share a timestamp. The file is still fine.
-func dropNullMuxerErrors(output string) string {
-	var kept []string
-	dropped := false
-	for _, line := range strings.Split(output, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "Last message repeated") {
-			// this belongs to the line before it
-			if dropped {
-				continue
-			}
-		} else {
-			dropped = strings.HasPrefix(line, "[null @ ")
-		}
-		if !dropped {
-			kept = append(kept, line)
-		}
-	}
-	return strings.TrimSpace(strings.Join(kept, "\n"))
-}
-
-// isCorruptExit tells a file ffmpeg can't decode apart from ffmpeg failing for some other
-// reason (missing, killed, permissions, no gpu). anything unexpected is not the file's fault,
-// since a bad file gets deleted.
-func isCorruptExit(err error, output string) bool {
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
-		return false
-	}
-	// windows keeps the whole 32 bit exit code, everything else only gets the low byte
-	switch exitErr.ExitCode() & 0xff {
-	case ffmpegExitErrorRate, ffmpegExitInvalidData:
-		return true
-	case 1:
-		// older ffmpeg versions exit 1 for everything, so go by the last thing it said
-		return strings.HasSuffix(output, "Invalid data found when processing input")
-	}
-	return false
-}
-
-type BadFile struct {
-	FileExt   string `json:"fileExt"`
-	Reacquire bool   `json:"reacquire"`
-	Service   string `json:"service"`
-	Date      int64  `json:"date"`
-	Reason    string `json:"reason"`
-	Size      int64  `json:"size,omitempty"`    // bytes. missing if unknown, or recorded before 3.7
-	Runtime   int64  `json:"runtime,omitempty"` // estimated, in seconds. missing if unknown
-}
+var registerMatchersOnce sync.Once
 
 // registerMatchers adds checkrr's own matchers to filetype.
 func registerMatchers() {
-	// I'm tired of waiting for filetype to support this. We'll force it by adding to the matchers on the fly.
-	// TODO: if h2non/filetype#120 ever gets completed, remove this logic
-	ts := filetype.AddType("ts", "MPEG-TS")
-	m2ts := filetype.AddType("m2ts", "MPEG-TS")
-	matchers.Video[ts] = mpegtsMatcher
-	matchers.Video[m2ts] = mpegtsMatcher
-	// filetype's mov matcher only accepts a few fixed header layouts; see quicktimeMatcher
-	qt := filetype.AddType("qt", "video/quicktime")
-	matchers.Video[qt] = quicktimeMatcher
+	registerMatchersOnce.Do(func() {
+		ts := filetype.AddType("ts", "MPEG-TS")
+		m2ts := filetype.AddType("m2ts", "MPEG-TS")
+		matchers.Video[ts] = mpegtsMatcher
+		matchers.Video[m2ts] = mpegtsMatcher
+		qt := filetype.AddType("qt", "video/quicktime")
+		matchers.Video[qt] = quicktimeMatcher
+	})
 }
 
-// TODO: if h2non/filetype#120 ever gets completed, remove this logic
 func mpegtsMatcher(buf []byte) bool {
-	return len(buf) > 1 &&
-		buf[0] == 0x47
+	return len(buf) > 1 && buf[0] == 0x47
 }

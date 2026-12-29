@@ -1,14 +1,20 @@
 lang: "en-us"
 checkrr:
-  checkpath: 
+  # Hard safety lock: when true (default), checkrr never modifies/deletes files
+  # and blocks all *arr write operations. Safe to mount media volumes as :ro.
+  readonly: true
+  # Log scan progress percentage every N% (0 to disable)
+  progresslog: 5
+  checkpath:
     - "/Movies/"
     - "/Movies-4k/"
     - "/tv/"
     - "/anime/"
     - "/Music/"
+  # SQLite database path (legacy BoltDB databases are automatically backed up to .bolt.bak and migrated)
   database: ./checkrr.db
-  debug: true
-  csvfile: "./badfiles.csv"
+  debug: false
+  csvfile: ""
   cron: "@daily"
   ignorehidden: true
   requireaudio: true
@@ -17,21 +23,15 @@ checkrr:
   ffmpeg-quick-seconds: 120
   ffmpeg-quick-windows: 1 # how many spots in the file to check. each one is ffmpeg-quick-seconds long
   ffmpeg-quick-confirm: false # decode the whole file if one of those spots looks bad
-  ffmpeg-hwaccel: vaapi
-  ffmpeg-hwaccel-device: /dev/dri/renderD128
+  ffmpeg-hwaccel: none
+  ffmpeg-hwaccel-device: ""
   ffprobe: true
   ignorepaths:
     - '/tv/ignored'
-  removevideo:
-    - "avi"
-    - "avc"
-    - "h265"
-  removelang:
-    - unknown
-  removeaudio:
-    - "DTS - 5.1"
-  removesubtitle: # embedded subtitles only. uses ffprobe's codec names, so srt is "subrip"
-    - "webvtt"
+  removevideo: []
+  removelang: []
+  removeaudio: []
+  removesubtitle: [] # embedded subtitles only; uses ffprobe codec names (e.g. "subrip")
   ignoreexts:
     - .txt
     - .nfo
@@ -41,42 +41,22 @@ logs:
   stdout:
     out: stdout
     formatter: default
-  file:
-    out: file
-    path: "/path/to/log"
-    formatter: default
-  jsonfile:
-    out: file
-    path: "/path/to/file"
-    formatter: json
-  syslog:
-    out: syslog
-    formatter: default
-    protocol: udp
-    addr: "localhost:514"
+# *arr integrations are disabled by default (read-only checker).
+# Set arr.enabled: true AND checkrr.readonly: false only if you explicitly want
+# checkrr to submit deletions/re-downloads to Sonarr/Radarr/Lidarr.
 arr:
+  enabled: false
   radarr:
     process: false
-    service: radarr # should be one of: sonarr radarr lidarr
+    service: radarr # sonarr | radarr | lidarr
     address: ""
     apikey: ""
     baseurl: /
     port: 7878
     ssl: false
-    blocklist: false # mark the release as failed in the arr so the same bad release is not grabbed again
-    mappings: # maps directories between docker and arr services
-      "/mnt/user/Movies/": "/Movies/" # what radarr sees: what checkrr sees
-  radarr-4k:
-    process: false
-    service: radarr
-    address: ""
-    apikey: ""
-    baseurl: /
-    port: 7979
-    ssl: true
-    blocklist: true
+    blocklist: false
     mappings:
-      "/mnt/user/Movies-4k/": "/Movies-4k/"
+      "/mnt/user/Movies/": "/Movies/"
   sonarr:
     process: false
     service: sonarr
@@ -88,17 +68,6 @@ arr:
     blocklist: false
     mappings:
       "/mnt/user/tv/": "/tv/"
-  anime:
-    process: false
-    service: sonarr
-    address: 127.0.0.1
-    apikey: ""
-    baseurl: /
-    port: 8888
-    ssl: false
-    blocklist: false
-    mappings:
-      "/mnt/user/anime/": "/anime/"
   lidarr:
     process: false
     service: lidarr
@@ -111,129 +80,14 @@ arr:
     mappings:
       "/mnt/user/Music/": "/Music"
 notifications:
-  discord:
-    url: ""
-    bundle: false # hold per-file notifications and send one summary per type when the run ends
-    notificationtypes: 
-      - reacquire
-      - unknowndetected
-      - problemdetected # any bad file, with the reason. also fires when no arr handles the file (reacquire only fires when one does)
-      - startrun
-      - endrun
-  healthchecks:
-    url: ""
-    bundle: false
-    notificationtypes: # start and end are required
-      - startrun
-      - endrun
-      - reacquire
-  telegram:
-    apitoken: ""
-    username: "@username" # This must start with an @ to send to a user, otherwise, list the channel name
-    chatid: 0 # Start checkrr, DM the bot, and then trigger a run. Checkrr will log the chatid to the console. Place the chatid value here.
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
   webhook:
     url: ""
     bundle: false
     notificationtypes:
-      - reacquire
-      - unknowndetected
       - problemdetected
+      - unknowndetected
       - startrun
       - endrun
-  pushbullet:
-    apitoken: ""
-    devices: 
-      - myDevice1
-      - iPhone14
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-  pushover:
-    apitoken: ""
-    recipient: ""
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-  gotify:
-    url: ""
-    authtoken: ""
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-  splunk:
-    url: ""
-    token: ""
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-  ntfy:
-    host: ""
-    topic: ""
-    token: "" # either use a token or a user and pass, not both.
-    user: ""
-    pass: ""
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-  smtp:
-    host: ""
-    port: 25
-    auth:
-      user: ""
-      pass: ""
-      enabled: false
-    starttls: false
-    ssl: false
-    from: ""
-    to: ""
-    bundle: false
-    notificationtypes:
-      - reacquire
-      - unknowndetected
-      - problemdetected
-      - startrun
-      - endrun
-stats: # These will slow down the runtime substantially, but... DATA
-  influxdb1:
-    url: ""
-    user: "" # leave this and pass blank if your server requires no authentication
-    pass: ""
-    bucket: "checkrr" # this database must exist already. Use influx command to create the database.
-  influxdb2:
-    url: ""
-    token: ""
-    org: "default"
-    bucket: "checkrr"
-  splunk:
-    address: "https://127.0.0.1:8088/services/collector" # You must have HTTP Event Collection enabled and configured
-    token: "HEC Token" # this is the HEC token for your input. Configure it to force ingestion into a metrics index
 webserver:
   port: 8585
   tls: false
@@ -243,3 +97,15 @@ webserver:
   baseurl: "/"
   trustedproxies:
     - 127.0.0.1
+  # When apikey or apikey_readonly is set, all /api/*, /metrics, and /mcp routes require authentication
+  # (only GET /api/v1/health remains public).
+  apikey: ""
+  apikey_readonly: "" # recommended for OpenClaw monitoring (GET only; read-only tools on /mcp)
+  auth:
+    # Explicit client CIDRs exempt from API key checks (separate from trustedproxies).
+    bypasscidrs: []
+  history:
+    keep: 200
+  mcp:
+    enabled: false
+    allowwrite: false
