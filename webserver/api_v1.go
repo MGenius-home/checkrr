@@ -31,6 +31,7 @@ func (w *Webserver) registerV1Routes(g *gin.RouterGroup) {
 	g.GET("/runs/:id", w.handleGetRun)
 
 	g.GET("/findings", w.handleListFindings)
+	g.POST("/findings/prune-missing", w.handlePruneMissingFindings)
 	g.GET("/findings/:id", w.handleGetFinding)
 	g.PATCH("/findings/:id", w.handleUpdateFinding)
 	g.DELETE("/findings/:id", w.handleDeleteFinding)
@@ -611,6 +612,22 @@ func (w *Webserver) handleDeleteFinding(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"deleted": true, "id": id})
+}
+
+func (w *Webserver) handlePruneMissingFindings(c *gin.Context) {
+	if w.store == nil || w.checkrr == nil {
+		writeErr(c, http.StatusInternalServerError, "engine_unavailable", "engine unavailable")
+		return
+	}
+	items, err := w.checkrr.PruneMissingFindings(c.Request.Context())
+	if err != nil {
+		writeErr(c, http.StatusInternalServerError, "prune_error", err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"resolvedCount": len(items),
+		"items":         items,
+	})
 }
 
 func (w *Webserver) handleRecheckFinding(c *gin.Context) {

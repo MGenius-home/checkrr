@@ -215,12 +215,17 @@ func (w *Webserver) mcpTools(allowWrite bool) []mcpToolDef {
 			},
 			mcpToolDef{
 				Name:        "recheck_finding",
-				Description: "Re-run integrity checking on a single finding's file (read-only).",
+				Description: "Re-run integrity checking on a single finding's file (read-only). If missing, resolves as removed even during an active scan.",
 				InputSchema: map[string]any{
 					"type":       "object",
 					"required":   []string{"id"},
 					"properties": map[string]any{"id": map[string]any{"type": "string"}},
 				},
+			},
+			mcpToolDef{
+				Name:        "prune_missing_findings",
+				Description: "Check all open/acknowledged findings against disk and resolve any whose file no longer exists as removed (safe during an active scan).",
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			},
 			mcpToolDef{
 				Name:        "update_finding_status",
@@ -336,7 +341,7 @@ func (w *Webserver) callMCPTool(ctx context.Context, name string, args map[strin
 	case "get_system_info":
 		return w.buildSystemInfo(ctx), nil
 
-	case "start_scan", "cancel_scan", "recheck_finding", "update_finding_status":
+	case "start_scan", "cancel_scan", "recheck_finding", "prune_missing_findings", "update_finding_status":
 		if !allowWrite {
 			return nil, &jsonRPCError{Code: -32001, Message: "write tools are disabled for this MCP server or API key"}
 		}
@@ -396,6 +401,15 @@ func (w *Webserver) callMCPWriteTool(ctx context.Context, name string, args map[
 			return nil, &jsonRPCError{Code: -32000, Message: err.Error()}
 		}
 		return res, nil
+	case "prune_missing_findings":
+		if w.store == nil || w.checkrr == nil {
+			return nil, &jsonRPCError{Code: -32000, Message: "engine unavailable"}
+		}
+		items, err := w.checkrr.PruneMissingFindings(ctx)
+		if err != nil {
+			return nil, &jsonRPCError{Code: -32000, Message: err.Error()}
+		}
+		return map[string]any{"resolvedCount": len(items), "items": items}, nil
 	case "update_finding_status":
 		if w.store == nil {
 			return nil, &jsonRPCError{Code: -32000, Message: "store unavailable"}

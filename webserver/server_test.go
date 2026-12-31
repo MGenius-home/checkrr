@@ -177,6 +177,25 @@ func TestFindingsScansMCPMetricsAndSPA(t *testing.T) {
 		t.Fatalf("delete finding unexpected: %d %s", rr.Code, rr.Body.String())
 	}
 
+	// Prune-missing endpoint: 403 on readonly key, 200 on full key resolving missing file.
+	_ = os.WriteFile(filepath.Join(mediaDir, "keep.mkv"), []byte("ok"), 0o644)
+	_, mf, err := st.UpsertFinding(store.Finding{
+		Path:     filepath.Join(mediaDir, "gone.rmvb"),
+		Root:     mediaDir,
+		Category: store.FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr := doReq(router, "POST", "/api/v1/findings/prune-missing", "", roHdr); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on prune-missing with ro key, got %d", rr.Code)
+	}
+	pruneRR := doReq(router, "POST", "/api/v1/findings/prune-missing", "", fullHdr)
+	if pruneRR.Code != http.StatusOK || !strings.Contains(pruneRR.Body.String(), `"resolvedCount":1`) || !strings.Contains(pruneRR.Body.String(), mf.ID) {
+		t.Fatalf("prune-missing unexpected: %d %s", pruneRR.Code, pruneRR.Body.String())
+	}
+
 	// Scoped scan rejects outside paths.
 	outside := filepath.Join(t.TempDir(), "x.mkv")
 	_ = os.WriteFile(outside, []byte("x"), 0o644)

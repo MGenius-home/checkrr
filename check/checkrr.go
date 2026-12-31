@@ -620,23 +620,26 @@ func (c *Checkrr) executeRun(ctx context.Context, runID, trigger string, roots [
 		for _, item := range inv.Items {
 			existingPaths[item.Path] = struct{}{}
 		}
+		healthyRoots := c.healthyRootsFor(roots, inv)
+
+		// Resolve missing/re-encoded findings right after inventory finishes
+		// so they clear immediately for both full and scoped scans.
+		if c.Store != nil && len(healthyRoots) > 0 {
+			c.resolveMissingAndEmit(runID, healthyRoots, existingPaths)
+		}
 
 		c.scanInventory(ctx, runID, trigger, roots, startedAt, &invDoneAt, inv)
 
 		if ctx.Err() != nil {
 			status = store.RunStatusCancelled
-		} else if !scoped && c.Store != nil {
-			// Auto-resolve findings for files removed since last scan and prune stale file rows.
-			if resolved, err := c.Store.ResolveMissingFindings(roots, existingPaths); err == nil {
-				for _, rf := range resolved {
-					c.emitDurableEvent("finding.resolved", runID, map[string]any{
-						"id":     rf.ID,
-						"path":   rf.Path,
-						"reason": rf.ResolvedReason,
-					})
-				}
+		} else if c.Store != nil {
+			// Catch files removed mid-scan as well.
+			if len(healthyRoots) > 0 {
+				c.resolveMissingAndEmit(runID, healthyRoots, existingPaths)
 			}
-			_, _ = c.Store.PruneStaleFiles(roots, runID)
+			if !scoped {
+				_, _ = c.Store.PruneStaleFiles(healthyRoots, runID)
+			}
 		}
 	}
 
@@ -693,30 +696,17 @@ func (c *Checkrr) executeRun(ctx context.Context, runID, trigger string, roots [
 }
 
 // RecheckFile checks a single file on demand without mutating scan counters or files on disk.
+// If the file no longer exists on disk and its configured root is mounted/non-empty,
+// the finding is immediately resolved as "removed" even while a full scan is active.
 func (c *Checkrr) RecheckFile(ctx context.Context, path string) (*RecheckResult, error) {
-	c.runMu.Lock()
-	if c.Running {
-		c.runMu.Unlock()
-		return nil, ErrScanRunning
-	}
-	c.Running = true
-	c.runMu.Unlock()
-	defer func() {
-		c.runMu.Lock()
-		c.Running = false
-		c.runMu.Unlock()
-	}()
-
 	start := time.Now()
-	if c.config != nil {
-		c.FromConfig(c.config)
-	}
-	c.normalizeHwaccel()
-	registerMatchers()
-
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			root := matchRoot(path, c.ConfiguredPaths())
+			if !isDirNonEmpty(root) {
+				return nil, fmt.Errorf("root %s is empty or unmounted; refusing to mark %s as removed", root, path)
+			}
 			resolved := false
 			var finding *store.Finding
 			if c.Store != nil {
@@ -740,6 +730,25 @@ func (c *Checkrr) RecheckFile(ctx context.Context, path string) (*RecheckResult,
 		}
 		return nil, err
 	}
+
+	c.runMu.Lock()
+	if c.Running {
+		c.runMu.Unlock()
+		return nil, ErrScanRunning
+	}
+	c.Running = true
+	c.runMu.Unlock()
+	defer func() {
+		c.runMu.Lock()
+		c.Running = false
+		c.runMu.Unlock()
+	}()
+
+	if c.config != nil {
+		c.FromConfig(c.config)
+	}
+	c.normalizeHwaccel()
+	registerMatchers()
 
 	root := matchRoot(path, c.ConfiguredPaths())
 	item := InventoryItem{
@@ -790,6 +799,117 @@ func (c *Checkrr) RecheckFile(ctx context.Context, path string) (*RecheckResult,
 		Duration: time.Since(start).Milliseconds(),
 		ReadOnly: c.IsReadOnly(),
 	}, nil
+}
+
+// PruneMissingFindings stats all open/acknowledged findings and resolves any
+// whose file no longer exists on disk (provided its configured root is mounted
+// and non-empty). Safe to call while a scan is actively running.
+func (c *Checkrr) PruneMissingFindings(ctx context.Context) ([]store.Finding, error) {
+	if c.Store == nil {
+		return []store.Finding{}, nil
+	}
+	active, err := c.Store.ListOpenAndAcknowledgedFindings()
+	if err != nil {
+		return nil, err
+	}
+
+	cfgRoots := c.ConfiguredPaths()
+	rootHealthy := make(map[string]bool, len(cfgRoots))
+	isHealthy := func(root string) bool {
+		if root == "" {
+			return false
+		}
+		if ok, cached := rootHealthy[root]; cached {
+			return ok
+		}
+		ok := isDirNonEmpty(root)
+		rootHealthy[root] = ok
+		return ok
+	}
+
+	resolved := make([]store.Finding, 0)
+	for _, f := range active {
+		if ctx.Err() != nil {
+			return resolved, ctx.Err()
+		}
+		root := f.Root
+		if root == "" {
+			root = matchRoot(f.Path, cfgRoots)
+		}
+		if !isHealthy(root) {
+			continue
+		}
+		if _, err := os.Stat(f.Path); err != nil && errors.Is(err, fs.ErrNotExist) {
+			ok, rf, err := c.Store.ResolveFindingByPath(f.Path, "removed")
+			if err != nil {
+				return resolved, err
+			}
+			if ok && rf != nil {
+				resolved = append(resolved, *rf)
+				c.emitDurableEvent("finding.resolved", "", map[string]any{
+					"id":     rf.ID,
+					"path":   rf.Path,
+					"reason": "removed",
+				})
+			}
+		}
+	}
+	return resolved, nil
+}
+
+func (c *Checkrr) healthyRootsFor(roots []string, inv InventoryResult) []string {
+	cfgRoots := c.ConfiguredPaths()
+	totals := make(map[string]int64, len(inv.RootStats))
+	for _, rs := range inv.RootStats {
+		totals[rs.Path] = rs.Total
+	}
+	out := make([]string, 0, len(roots))
+	for _, r := range roots {
+		walkErr := inv.WalkErrors[r]
+		cfgRoot := matchRoot(r, cfgRoots)
+		if filepath.Clean(r) == filepath.Clean(cfgRoot) {
+			if walkErr == nil && (totals[r] > 0 || isDirNonEmpty(r)) {
+				out = append(out, r)
+			}
+			continue
+		}
+		// Scoped subfolder: resolve if walk succeeded (or folder itself was removed/renamed)
+		// while the parent configured root is still mounted and non-empty.
+		if (walkErr == nil || errors.Is(walkErr, fs.ErrNotExist)) && isDirNonEmpty(cfgRoot) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (c *Checkrr) resolveMissingAndEmit(runID string, healthyRoots []string, existingPaths map[string]struct{}) {
+	resolved, err := c.Store.ResolveMissingFindings(healthyRoots, existingPaths)
+	if err != nil {
+		return
+	}
+	for _, rf := range resolved {
+		c.emitDurableEvent("finding.resolved", runID, map[string]any{
+			"id":     rf.ID,
+			"path":   rf.Path,
+			"reason": rf.ResolvedReason,
+		})
+	}
+}
+
+func isDirNonEmpty(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return len(names) > 0
+	}
+	return len(names) > 0
 }
 
 func (c *Checkrr) warnFFProbeDisabledOptions() {

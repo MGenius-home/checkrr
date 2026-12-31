@@ -133,6 +133,37 @@ func TestFindingsLifecycleAndAutoResolve(t *testing.T) {
 	if len(missing) != 1 || missing[0].ID != stored2.ID || missing[0].ResolvedReason != "removed" {
 		t.Fatalf("unexpected resolved missing findings: %+v", missing)
 	}
+
+	// Scoped subfolder matching and SQL wildcard characters (% and _) in paths.
+	_, wf, err := st.UpsertFinding(Finding{
+		Path:     "/media/tv/Show_100%/ep1.rmvb",
+		Root:     "/media/tv",
+		Category: FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+	if err != nil {
+		t.Fatalf("upsert wildcard finding: %v", err)
+	}
+	_, sib, err := st.UpsertFinding(Finding{
+		Path:     "/media/tv/OtherShow/ep1.rmvb",
+		Root:     "/media/tv",
+		Category: FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+	if err != nil {
+		t.Fatalf("upsert sibling finding: %v", err)
+	}
+	scopedResolved, err := st.ResolveMissingFindings([]string{"/media/tv/Show_100%"}, map[string]struct{}{})
+	if err != nil {
+		t.Fatalf("scoped ResolveMissingFindings: %v", err)
+	}
+	if len(scopedResolved) != 1 || scopedResolved[0].ID != wf.ID {
+		t.Fatalf("expected only scoped wildcard finding resolved, got %+v", scopedResolved)
+	}
+	sibCheck, err := st.GetFinding(sib.ID)
+	if err != nil || sibCheck.Status != FindingStatusOpen {
+		t.Fatalf("expected sibling finding to stay open, got %+v err=%v", sibCheck, err)
+	}
 }
 
 func TestDurableEventsAndLibraryStats(t *testing.T) {

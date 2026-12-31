@@ -131,7 +131,11 @@ export function FindingDrawer({ finding, onClose, onStatusChange, onRecheck, onD
 
           {finding.resolvedAt && (
             <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
-              Resolved {formatDateTime(finding.resolvedAt)} ({finding.resolvedReason || 'manual'}).
+              Resolved {formatDateTime(finding.resolvedAt)} (
+              {finding.resolvedReason === 'removed'
+                ? 'file deleted / missing'
+                : finding.resolvedReason || 'manual'}
+              ).
             </div>
           )}
 

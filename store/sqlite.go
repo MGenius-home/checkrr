@@ -576,45 +576,70 @@ func (s *Store) ResolveFindingByPath(path, reason string) (bool, *Finding, error
 	return true, existing, nil
 }
 
-func (s *Store) ResolveMissingFindings(roots []string, existingPaths map[string]struct{}) ([]Finding, error) {
-	if len(roots) == 0 {
-		return nil, nil
-	}
-	placeholders := strings.Repeat("?,", len(roots))
-	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, 0, len(roots)+2)
-	args = append(args, FindingStatusOpen, FindingStatusAcknowledged)
-	for _, r := range roots {
-		args = append(args, r)
-	}
-
+func (s *Store) ListOpenAndAcknowledgedFindings() ([]Finding, error) {
 	rows, err := s.db.Query(
 		`SELECT id, path, root, category, severity, status, summary, details,
 		        file_ext, size_bytes, duration_sec, video_codec, audio_codec,
 		        first_seen_at, last_seen_at, last_run_id, resolved_at, resolved_reason
 		 FROM findings
-		 WHERE status IN (?, ?) AND root IN (`+placeholders+`)`,
-		args...,
+		 WHERE status IN (?, ?)`,
+		FindingStatusOpen, FindingStatusAcknowledged,
 	)
 	if err != nil {
 		return nil, err
 	}
-	var missing []Finding
+	defer rows.Close()
+
+	var out []Finding
 	for rows.Next() {
 		f, err := scanFinding(rows)
 		if err != nil {
-			_ = rows.Close()
 			return nil, err
 		}
-		if _, ok := existingPaths[f.Path]; !ok {
-			missing = append(missing, *f)
-		}
+		out = append(out, *f)
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+	return out, rows.Err()
+}
+
+func pathMatchesScope(filePath, scope string) bool {
+	cleanFile := filepath.Clean(filePath)
+	cleanScope := filepath.Clean(scope)
+	if cleanFile == cleanScope {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if cleanScope == sep {
+		return strings.HasPrefix(cleanFile, sep)
+	}
+	return strings.HasPrefix(cleanFile, cleanScope+sep)
+}
+
+func (s *Store) ResolveMissingFindings(scannedPaths []string, existingPaths map[string]struct{}) ([]Finding, error) {
+	if len(scannedPaths) == 0 {
+		return nil, nil
+	}
+
+	active, err := s.ListOpenAndAcknowledgedFindings()
+	if err != nil {
 		return nil, err
 	}
-	_ = rows.Close()
+
+	var missing []Finding
+	for _, f := range active {
+		if _, ok := existingPaths[f.Path]; ok {
+			continue
+		}
+		inScope := false
+		for _, sp := range scannedPaths {
+			if pathMatchesScope(f.Path, sp) {
+				inScope = true
+				break
+			}
+		}
+		if inScope {
+			missing = append(missing, f)
+		}
+	}
 
 	if len(missing) == 0 {
 		return nil, nil

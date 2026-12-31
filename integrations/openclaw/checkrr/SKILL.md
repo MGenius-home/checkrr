@@ -90,11 +90,18 @@ curl -fsS -X PATCH -H "X-Api-Key: $CHECKRR_API_KEY" \
   "$CHECKRR_URL/api/v1/findings/<id>"
 ```
 
-Recheck a single finding's file:
+Recheck a single finding's file (if missing, resolves immediately as `removed` even during an active scan):
 
 ```bash
 curl -fsS -X POST -H "X-Api-Key: $CHECKRR_API_KEY" \
   "$CHECKRR_URL/api/v1/findings/<id>/recheck"
+```
+
+Close all open/acknowledged findings whose files were deleted or re-encoded to a new extension (safe while a scan is running):
+
+```bash
+curl -fsS -X POST -H "X-Api-Key: $CHECKRR_API_KEY" \
+  "$CHECKRR_URL/api/v1/findings/prune-missing"
 ```
 
 ## Optional MCP Configuration

@@ -30,12 +30,14 @@ type InventoryResult struct {
 	NewFiles   int64
 	NewBytes   int64
 	RootStats  []progress.RootProgress
+	WalkErrors map[string]error
 }
 
 func (c *Checkrr) inventoryRoots(ctx context.Context, runID string, roots []string) (InventoryResult, error) {
 	res := InventoryResult{
-		Items:     make([]InventoryItem, 0, 256),
-		RootStats: make([]progress.RootProgress, 0, len(roots)),
+		Items:      make([]InventoryItem, 0, 256),
+		RootStats:  make([]progress.RootProgress, 0, len(roots)),
+		WalkErrors: make(map[string]error),
 	}
 	rootIdx := make(map[string]int, len(roots))
 	for i, r := range roots {
@@ -117,6 +119,7 @@ func (c *Checkrr) inventoryRoots(ctx context.Context, runID string, roots []stri
 			if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
 				return res, walkErr
 			}
+			res.WalkErrors[root] = walkErr
 			if c.Logger != nil {
 				c.Logger.WithFields(log.Fields{"path": root}).Error(
 					c.localize("CheckGenericError", map[string]any{"Error": walkErr.Error()}, walkErr.Error()),

@@ -313,3 +313,111 @@ func TestParallelWorkersScan(t *testing.T) {
 		t.Logf("note: mock ffmpeg completed too quickly to observe >1 simultaneous active job (peak=%d)", peak)
 	}
 }
+
+func TestResolveReencodedFindingsWhileScanningAndScoped(t *testing.T) {
+	installMockMediaTools(t)
+	mediaDir := t.TempDir()
+	blakeDir := filepath.Join(mediaDir, "Blake 7")
+	otherDir := filepath.Join(mediaDir, "Other Show")
+	_ = os.MkdirAll(blakeDir, 0o755)
+	_ = os.MkdirAll(otherDir, 0o755)
+
+	// Re-encoded file exists as .mkv, while old .rmvb finding is stale.
+	newMKV := filepath.Join(blakeDir, "Blake's 7 - S00E01 - Season 1 Extras.mkv")
+	oldRMVB := filepath.Join(blakeDir, "Blake's 7 - S00E01 - Season 1 Extras.rmvb")
+	oldRMVB2 := filepath.Join(blakeDir, "Blake's 7 - S00E03 - Season 3 Extras.rmvb")
+	oldRMVB3 := filepath.Join(blakeDir, "Blake's 7 - S00E04 - Season 4 Extras.rmvb")
+	siblingCorrupt := filepath.Join(otherDir, "ep1.rmvb")
+	writeMKV(t, newMKV)
+	writeMKV(t, filepath.Join(otherDir, "keep.mkv"))
+
+	c, st, _, _ := newTestEngine(t, mediaDir, false)
+	for _, p := range []string{oldRMVB, oldRMVB2, oldRMVB3, siblingCorrupt} {
+		if _, _, err := st.UpsertFinding(store.Finding{
+			Path:     p,
+			Root:     mediaDir,
+			Category: store.FindingCategoryCorrupt,
+			Summary:  "invalid stream",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate an active scan running while rechecking/pruning missing files.
+	c.runMu.Lock()
+	c.Running = true
+	c.runMu.Unlock()
+
+	// (a) RecheckFile on missing .rmvb resolves immediately even while Running=true.
+	rr, err := c.RecheckFile(context.Background(), oldRMVB)
+	if err != nil {
+		t.Fatalf("RecheckFile on missing file during active scan failed: %v", err)
+	}
+	if !rr.Resolved || rr.Outcome != "removed" || rr.Finding == nil || rr.Finding.ResolvedReason != "removed" {
+		t.Fatalf("unexpected RecheckFile result: %+v", rr)
+	}
+
+	// (b) PruneMissingFindings resolves oldRMVB2 and siblingCorrupt while Running=true.
+	pruned, err := c.PruneMissingFindings(context.Background())
+	if err != nil {
+		t.Fatalf("PruneMissingFindings failed: %v", err)
+	}
+	if len(pruned) != 3 {
+		t.Fatalf("expected 3 pruned findings (oldRMVB2, oldRMVB3, siblingCorrupt), got %d", len(pruned))
+	}
+
+	c.runMu.Lock()
+	c.Running = false
+	c.runMu.Unlock()
+
+	// Safety guard: empty/unmounted root must NOT prune findings.
+	emptyRoot := t.TempDir()
+	_ = c.FullConfig.Set("checkrr.checkpath", []string{emptyRoot})
+	c.FromConfig(c.FullConfig.Cut("checkrr"))
+	unmountedPath := filepath.Join(emptyRoot, "ep.rmvb")
+	_, _, _ = st.UpsertFinding(store.Finding{
+		Path:     unmountedPath,
+		Root:     emptyRoot,
+		Category: store.FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+	if _, err := c.RecheckFile(context.Background(), unmountedPath); err == nil {
+		t.Fatalf("expected RecheckFile to refuse resolving under empty/unmounted root")
+	}
+	prunedEmpty, err := c.PruneMissingFindings(context.Background())
+	if err != nil || len(prunedEmpty) != 0 {
+		t.Fatalf("expected 0 pruned on empty root, got %d err=%v", len(prunedEmpty), err)
+	}
+	stillOpen, _ := st.GetFinding(store.FindingID(unmountedPath))
+	if stillOpen.Status != store.FindingStatusOpen {
+		t.Fatalf("expected finding under empty root to stay open, got %s", stillOpen.Status)
+	}
+
+	// (c) Scoped scan of Blake 7 resolves stale .rmvb inside Blake 7 without touching sibling folder.
+	_ = c.FullConfig.Set("checkrr.checkpath", []string{mediaDir})
+	c.FromConfig(c.FullConfig.Cut("checkrr"))
+	_, _, _ = st.UpsertFinding(store.Finding{
+		Path:     oldRMVB,
+		Root:     mediaDir,
+		Category: store.FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+	_, _, _ = st.UpsertFinding(store.Finding{
+		Path:     siblingCorrupt,
+		Root:     mediaDir,
+		Category: store.FindingCategoryCorrupt,
+		Summary:  "invalid stream",
+	})
+
+	if _, err := c.Start(context.Background(), ScanOptions{Trigger: "scoped-test", Paths: []string{blakeDir}}); err != nil {
+		t.Fatalf("scoped Start: %v", err)
+	}
+	resolvedBlake, _ := st.GetFinding(store.FindingID(oldRMVB))
+	if resolvedBlake.Status != store.FindingStatusResolved || resolvedBlake.ResolvedReason != "removed" {
+		t.Fatalf("expected Blake 7 stale .rmvb resolved, got %+v", resolvedBlake)
+	}
+	keptSibling, _ := st.GetFinding(store.FindingID(siblingCorrupt))
+	if keptSibling.Status != store.FindingStatusOpen {
+		t.Fatalf("expected sibling folder finding to remain open after scoped scan, got %+v", keptSibling)
+	}
+}

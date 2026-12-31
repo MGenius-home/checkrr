@@ -127,6 +127,10 @@ export const api = {
     request<RecheckResult>(`./api/v1/findings/${encodeURIComponent(id)}/recheck`, {
       method: 'POST',
     }),
+  pruneMissingFindings: () =>
+    request<{ resolvedCount: number; items: Finding[] }>('./api/v1/findings/prune-missing', {
+      method: 'POST',
+    }),
   getLibraryStats: () => request<LibraryStats>('./api/v1/library/stats'),
   getSystem: () => request<SystemInfo>('./api/v1/system'),
 };

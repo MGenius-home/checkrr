@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react';
+import { ChevronLeft, ChevronRight, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import type { Finding, FindingPage, FindingStatus } from '../api/types';
 import { formatBytes, formatRelative, splitFilePath } from '../lib/format';
@@ -33,6 +33,7 @@ export function Findings({ initialCategory, roots, refreshSignal, onNotify, onCh
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<FindingPage>({ items: [], total: 0, limit: PAGE_SIZE, offset: 0 });
   const [loading, setLoading] = useState(true);
+  const [pruning, setPruning] = useState(false);
   const [selected, setSelected] = useState<Finding | null>(null);
 
   useEffect(() => {
@@ -115,6 +116,24 @@ export function Findings({ initialCategory, roots, refreshSignal, onNotify, onCh
     }
   };
 
+  const handlePruneMissing = async () => {
+    setPruning(true);
+    try {
+      const res = await api.pruneMissingFindings();
+      if (res.resolvedCount > 0) {
+        onNotify(`Closed ${res.resolvedCount} missing/deleted ${res.resolvedCount === 1 ? 'finding' : 'findings'}`);
+      } else {
+        onNotify('No missing/deleted findings found');
+      }
+      await load();
+      onChanged();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Prune missing failed', 'error');
+    } finally {
+      setPruning(false);
+    }
+  };
+
   const totalPages = Math.max(1, Math.ceil(page.total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
 
@@ -170,6 +189,16 @@ export function Findings({ initialCategory, roots, refreshSignal, onNotify, onCh
                 ))}
               </select>
             )}
+
+            <button
+              onClick={handlePruneMissing}
+              disabled={pruning}
+              title="Close open/acknowledged findings whose file no longer exists on disk (e.g. deleted or re-encoded to a new extension). Safe while scanning."
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${pruning ? 'animate-spin' : ''}`} />
+              {pruning ? 'Checking…' : 'Prune Missing'}
+            </button>
           </div>
         </div>
 
